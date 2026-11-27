@@ -65,7 +65,6 @@ use crate::envelope::Decoded;
 use crate::envelope::Envelope;
 use crate::envelope::EnvelopeDecoder;
 use crate::error::ConnectError;
-use crate::handler::BoxStream;
 use crate::interceptor::{
     Interceptor, InterceptorChain, RequestHead, call_bidi_streaming_intercepted,
     call_client_streaming_intercepted, call_server_streaming_intercepted, call_unary_intercepted,
@@ -618,7 +617,7 @@ impl Limits {
     }
 
     /// The buffa decode options these limits imply.
-    #[doc(hidden)] // read by generated dispatch via `RequestContext`
+    #[doc(hidden)] // the service copies these onto each request `Payload`
     #[must_use]
     pub fn decode_options(&self) -> buffa::DecodeOptions {
         buffa::DecodeOptions::new().with_element_memory_limit(self.element_memory_limit)
@@ -2927,12 +2926,12 @@ fn decode_request_body<B>(
     max_message_size: usize,
     streaming_encoding: Option<String>,
     compression: Arc<CompressionRegistry>,
-) -> BoxStream<Result<Bytes, ConnectError>>
+) -> RequestBodyStream<B>
 where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: std::fmt::Display + Send,
 {
-    Box::pin(RequestBodyStream {
+    RequestBodyStream {
         decoding: Some(DecodeState {
             body: Box::pin(body),
             decoder: EnvelopeDecoder::new(max_message_size, streaming_encoding, compression),
@@ -2940,7 +2939,7 @@ where
         }),
         #[cfg(not(target_arch = "wasm32"))]
         runtime: tokio::runtime::Handle::try_current().ok(),
-    })
+    }
 }
 
 /// The stream behind [`decode_request_body`].
@@ -3556,6 +3555,7 @@ pub mod axum_integration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::BoxStream;
     use futures::FutureExt as _;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -5599,7 +5599,7 @@ mod tests {
             let request_stream =
                 decode_request_body(body, DEFAULT_MAX_MESSAGE_SIZE, None, Arc::clone(&registry));
             Self {
-                request_stream: Some(request_stream),
+                request_stream: Some(Box::pin(request_stream)),
                 body_dropped,
                 registry,
             }
@@ -7555,5 +7555,475 @@ mod intercept_head_tests {
         .expect("dispatch should succeed");
 
         assert_eq!(*seen.lock().unwrap(), Some("alice"));
+    }
+}
+
+/// Tests `reflect_request` and `reflect_response` on every dispatch path that
+/// builds a context from a method's `Spec`.
+#[cfg(all(test, feature = "reflect"))]
+mod reflect_message_tests {
+    use super::*;
+    use crate::envelope::Envelope;
+    use crate::interceptor::{
+        Interceptor, Next, NextStream, PayloadStream, StreamRequest, StreamResponse, UnaryRequest,
+        UnaryResponse,
+    };
+    use crate::reflect::{MessageType, Reflected};
+    use buffa_descriptor::reflect::ValueRef;
+    use buffa_types::google::protobuf::__buffa::view::StringValueView;
+    use buffa_types::google::protobuf::{StringValue, UInt32Value};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type Reflect =
+        for<'a> fn(&crate::Spec, &'a crate::Payload) -> Option<Result<Reflected<'a>, ConnectError>>;
+
+    /// Records what `reflect_request` and `reflect_response` returned for
+    /// each message, as `"<direction>: <type name>"`.
+    #[derive(Clone, Default)]
+    struct Recorder {
+        seen: Arc<Mutex<Vec<String>>>,
+        /// The `value` field of each reflected request.
+        request_values: Arc<Mutex<Vec<String>>>,
+        /// Decodes done by `reflect_response`.
+        response_decodes: Arc<AtomicUsize>,
+    }
+
+    impl Recorder {
+        fn record(
+            &self,
+            direction: &str,
+            reflect: Reflect,
+            spec: Option<crate::Spec>,
+            payload: &crate::Payload,
+        ) {
+            let before = crate::__decode_count::get();
+            let result = match spec.and_then(|spec| reflect(&spec, payload)) {
+                None => "none".to_owned(),
+                Some(Ok(message)) => {
+                    let descriptor = message.message_descriptor();
+                    if direction == "request"
+                        && let Some(field) = descriptor.field_by_name("value")
+                        && let ValueRef::String(value) = message.get(field)
+                    {
+                        self.request_values.lock().unwrap().push(value.to_owned());
+                    }
+                    descriptor.full_name().to_owned()
+                }
+                Some(Err(error)) => format!("error: {}", error.code.as_str()),
+            };
+            if direction == "response" {
+                self.response_decodes
+                    .fetch_add(crate::__decode_count::get() - before, Ordering::Relaxed);
+            }
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("{direction}: {result}"));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Interceptor for Recorder {
+        async fn intercept_unary(
+            &self,
+            req: UnaryRequest,
+            next: Next<'_>,
+        ) -> Result<UnaryResponse, ConnectError> {
+            let spec = req.ctx.spec();
+            self.record("request", crate::Spec::reflect_request, spec, &req.payload);
+            let response = next.run(req).await?;
+            self.record(
+                "response",
+                crate::Spec::reflect_response,
+                spec,
+                &response.body,
+            );
+            Ok(response)
+        }
+
+        async fn intercept_streaming(
+            &self,
+            req: StreamRequest,
+            inbound: PayloadStream,
+            next: NextStream<'_>,
+        ) -> Result<StreamResponse, ConnectError> {
+            let (recorder, spec) = (self.clone(), req.ctx.spec());
+            let inbound = inbound.map(move |payload| {
+                if let Ok(payload) = &payload {
+                    recorder.record("request", crate::Spec::reflect_request, spec, payload);
+                }
+                payload
+            });
+            let recorder = self.clone();
+            let response = next.run(req, Box::pin(inbound)).await?;
+            Ok(response.map_body(|outbound| -> PayloadStream {
+                Box::pin(outbound.map(move |payload| {
+                    if let Ok(payload) = &payload {
+                        recorder.record("response", crate::Spec::reflect_response, spec, payload);
+                    }
+                    payload
+                }))
+            }))
+        }
+    }
+
+    /// Returns the length of `req.value`.
+    fn length(req: &StringValue) -> UInt32Value {
+        UInt32Value {
+            value: u32::try_from(req.value.len()).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    fn router() -> Arc<Router> {
+        let unary = || {
+            crate::handler_fn(|_ctx: RequestContext, req: StringValue| async move {
+                crate::Response::ok(length(&req))
+            })
+        };
+        let server_stream = crate::handler::streaming_handler_fn(
+            |_ctx: RequestContext, req: StringValue| async move {
+                crate::Response::stream_ok(futures::stream::iter([Ok(length(&req))]))
+            },
+        );
+        let client_stream = crate::handler::client_streaming_handler_fn(
+            |_ctx: RequestContext, mut requests: crate::ServiceStream<StringValue>| async move {
+                let mut count = 0;
+                while let Some(request) = requests.next().await {
+                    request?;
+                    count += 1;
+                }
+                crate::Response::ok(UInt32Value {
+                    value: count,
+                    ..Default::default()
+                })
+            },
+        );
+        let bidi_stream = crate::handler::bidi_streaming_handler_fn(
+            |_ctx: RequestContext, requests: crate::ServiceStream<StringValue>| async move {
+                let responses = requests.map(|request| request.map(|request| length(&request)));
+                crate::Response::ok(Box::pin(responses) as crate::ServiceStream<UInt32Value>)
+            },
+        );
+        // Receives the view cached by a reflecting interceptor, unless a later
+        // interceptor replaced the request.
+        let unary_view = crate::view_handler_fn(
+            |_ctx, req: buffa::view::OwnedView<StringValueView<'static>>, format| async move {
+                let value = u32::try_from(req.reborrow().value.len()).unwrap();
+                crate::Response::ok(UInt32Value {
+                    value,
+                    ..Default::default()
+                })?
+                .encode::<UInt32Value>(format)
+            },
+        );
+        let spec = |procedure, stream_type| {
+            crate::Spec::server(procedure, stream_type)
+                .with_request_type(MessageType::of::<StringValue>())
+                .with_response_type(MessageType::of::<UInt32Value>())
+        };
+        Arc::new(
+            Router::new()
+                .route("svc", "Unary", unary())
+                .with_spec(spec("/svc/Unary", crate::StreamType::Unary))
+                .route_view("svc", "UnaryView", unary_view)
+                .with_spec(spec("/svc/UnaryView", crate::StreamType::Unary))
+                .route_idempotent("svc", "Get", unary())
+                .with_spec(
+                    spec("/svc/Get", crate::StreamType::Unary)
+                        .with_idempotency_level(crate::IdempotencyLevel::NoSideEffects),
+                )
+                .route("svc", "Plain", unary())
+                .route_server_stream("svc", "Stream", server_stream)
+                .with_spec(spec("/svc/Stream", crate::StreamType::ServerStream))
+                .route_client_stream::<_, StringValue, UInt32Value>("svc", "Upload", client_stream)
+                .with_spec(spec("/svc/Upload", crate::StreamType::ClientStream))
+                .route_bidi_stream::<_, StringValue, UInt32Value>("svc", "Chat", bidi_stream)
+                .with_spec(spec("/svc/Chat", crate::StreamType::BidiStream)),
+        )
+    }
+
+    fn message() -> Bytes {
+        crate::codec::encode_proto(&StringValue {
+            value: "hi".into(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn enveloped(message: Bytes) -> Bytes {
+        Envelope::data(message).encode()
+    }
+
+    /// What [`send`] observed.
+    struct Sent {
+        /// What the recorder recorded.
+        seen: Vec<String>,
+        /// The `value` field of each request the recorder reflected.
+        request_values: Vec<String>,
+        /// Number of request decodes by the recorder or the handler.
+        request_decodes: usize,
+        /// Number of response decodes by the recorder.
+        response_decodes: usize,
+        body: Bytes,
+    }
+
+    /// Sends `req` through `outer`, the recorder, then `inner`.
+    async fn send(
+        req: Request<Full<Bytes>>,
+        outer: Vec<Arc<dyn Interceptor>>,
+        inner: Vec<Arc<dyn Interceptor>>,
+    ) -> Sent {
+        let recorder = Recorder::default();
+        let mut interceptors = outer;
+        interceptors.push(Arc::new(recorder.clone()));
+        interceptors.extend(inner);
+        crate::__decode_count::reset();
+        let response = handle_request(
+            router(),
+            req,
+            Limits::default(),
+            Arc::new(CompressionRegistry::new()),
+            &CompressionPolicy::default(),
+            &DeadlinePolicy::new(),
+            &interceptors,
+        )
+        .await;
+        // Streamed messages are read while the response body is polled.
+        let body = match response {
+            Ok(response) => response.into_body().collect().await.unwrap().to_bytes(),
+            Err(_) => Bytes::new(),
+        };
+        let decodes = crate::__decode_count::get();
+        let response_decodes = recorder.response_decodes.load(Ordering::Relaxed);
+        Sent {
+            seen: recorder.seen.lock().unwrap().clone(),
+            request_values: recorder.request_values.lock().unwrap().clone(),
+            request_decodes: decodes - response_decodes,
+            response_decodes,
+            body,
+        }
+    }
+
+    /// POSTs `body` to `path` through the recorder.
+    async fn reflected(path: &str, content_type: &str, body: Bytes) -> Sent {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Full::new(body))
+            .unwrap();
+        send(req, vec![], vec![]).await
+    }
+
+    const REQUEST: &str = "request: google.protobuf.StringValue";
+    const RESPONSE: &str = "response: google.protobuf.UInt32Value";
+
+    #[tokio::test]
+    async fn connect_unary_reflects_and_decodes_once() {
+        let sent = reflected("/svc/Unary", "application/proto", message()).await;
+        assert_eq!(sent.seen, [REQUEST, RESPONSE]);
+        assert_eq!(sent.request_values, ["hi"]);
+        // The handler reuses the request the interceptor decoded.
+        assert_eq!((sent.request_decodes, sent.response_decodes), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn grpc_unary_reflects_and_decodes_once() {
+        let sent = reflected("/svc/Unary", "application/grpc", enveloped(message())).await;
+        assert_eq!(sent.seen, [REQUEST, RESPONSE]);
+        assert_eq!((sent.request_decodes, sent.response_decodes), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn connect_get_reflects_and_decodes_once() {
+        // `message()` in base64url.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/svc/Get?message=CgJoaQ&encoding=proto&base64=1&connect=v1")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let sent = send(req, vec![], vec![]).await;
+        assert_eq!(sent.seen, [REQUEST, RESPONSE]);
+        assert_eq!(sent.request_values, ["hi"]);
+        assert_eq!((sent.request_decodes, sent.response_decodes), (1, 1));
+    }
+
+    #[cfg(feature = "json")]
+    #[tokio::test]
+    async fn connect_json_reflects_and_decodes_once() {
+        let body = Bytes::from_static(br#""hi""#);
+        let sent = reflected("/svc/Unary", "application/json", body).await;
+        assert_eq!(sent.seen, [REQUEST, RESPONSE]);
+        assert_eq!(sent.request_values, ["hi"]);
+        assert_eq!((sent.request_decodes, sent.response_decodes), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn server_streaming_reflects_and_decodes_once() {
+        let body = enveloped(message());
+        let sent = reflected("/svc/Stream", "application/connect+proto", body).await;
+        assert_eq!(sent.seen, [REQUEST, RESPONSE]);
+        assert_eq!((sent.request_decodes, sent.response_decodes), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn client_streaming_reflects_each_message() {
+        let body = [enveloped(message()), enveloped(message())].concat();
+        let sent = reflected("/svc/Upload", "application/connect+proto", body.into()).await;
+        assert_eq!(sent.seen, [REQUEST, REQUEST, RESPONSE]);
+        assert_eq!((sent.request_decodes, sent.response_decodes), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn bidi_streaming_reflects_each_message() {
+        let body = [enveloped(message()), enveloped(message())].concat();
+        let sent = reflected("/svc/Chat", "application/connect+proto", body.into()).await;
+        assert_eq!(sent.seen, [REQUEST, RESPONSE, REQUEST, RESPONSE]);
+        assert_eq!((sent.request_decodes, sent.response_decodes), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn route_without_message_types_is_none() {
+        let sent = reflected("/svc/Plain", "application/proto", message()).await;
+        assert_eq!(sent.seen, ["request: none", "response: none"]);
+        // Only the handler decodes the request.
+        assert_eq!((sent.request_decodes, sent.response_decodes), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn malformed_request_is_invalid_argument() {
+        let sent = reflected(
+            "/svc/Unary",
+            "application/proto",
+            Bytes::from_static(&[0xff]),
+        )
+        .await;
+        assert_eq!(sent.seen, ["request: error: invalid_argument"]);
+    }
+
+    /// Replaces every unary request with `"hello"`.
+    struct Replace;
+
+    #[async_trait::async_trait]
+    impl Interceptor for Replace {
+        async fn intercept_unary(
+            &self,
+            mut req: UnaryRequest,
+            next: Next<'_>,
+        ) -> Result<UnaryResponse, ConnectError> {
+            req.payload.set_message(StringValue {
+                value: "hello".into(),
+                ..Default::default()
+            });
+            next.run(req).await
+        }
+    }
+
+    fn post_unary() -> Request<Full<Bytes>> {
+        post("/svc/Unary")
+    }
+
+    fn post(path: &str) -> Request<Full<Bytes>> {
+        Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/proto")
+            .body(Full::new(message()))
+            .unwrap()
+    }
+
+    /// The length the handler returned.
+    fn length_of(body: &Bytes) -> u32 {
+        crate::codec::decode_proto::<UInt32Value>(body)
+            .unwrap()
+            .value
+    }
+
+    #[tokio::test]
+    async fn reflects_a_replaced_request() {
+        let sent = send(post_unary(), vec![Arc::new(Replace)], vec![]).await;
+        assert_eq!(sent.seen, [REQUEST, RESPONSE]);
+        assert_eq!(sent.request_values, ["hello"]);
+        assert_eq!(length_of(&sent.body), 5);
+    }
+
+    /// Replaces every unary request with one carrying more unknown fields
+    /// than the default decode limits allow.
+    struct ReplaceOverLimit;
+
+    #[async_trait::async_trait]
+    impl Interceptor for ReplaceOverLimit {
+        async fn intercept_unary(
+            &self,
+            mut req: UnaryRequest,
+            next: Next<'_>,
+        ) -> Result<UnaryResponse, ConnectError> {
+            let replacement: StringValue = buffa::DecodeOptions::new()
+                .with_unknown_field_limit(usize::MAX)
+                .decode_from_slice(&crate::request::tests::unknown_field_overflow_body())
+                .unwrap();
+            req.payload.set_message(replacement);
+            next.run(req).await
+        }
+    }
+
+    /// Rejects any request `reflect_request` fails on.
+    struct Validate;
+
+    #[async_trait::async_trait]
+    impl Interceptor for Validate {
+        async fn intercept_unary(
+            &self,
+            req: UnaryRequest,
+            next: Next<'_>,
+        ) -> Result<UnaryResponse, ConnectError> {
+            if let Some(message) = req.ctx.reflect_request(&req.payload) {
+                message?;
+            }
+            next.run(req).await
+        }
+    }
+
+    /// The response body of a call to `path` through `interceptors`, or its
+    /// error code.
+    async fn outcome(
+        path: &str,
+        interceptors: &[Arc<dyn Interceptor>],
+    ) -> Result<Bytes, crate::ErrorCode> {
+        let response = handle_request(
+            router(),
+            post(path),
+            Limits::default(),
+            Arc::new(CompressionRegistry::new()),
+            &CompressionPolicy::default(),
+            &DeadlinePolicy::new(),
+            interceptors,
+        )
+        .await
+        .map_err(|e| e.code)?;
+        Ok(response.into_body().collect().await.unwrap().to_bytes())
+    }
+
+    #[tokio::test]
+    async fn reflecting_a_replacement_doesnt_change_the_handlers_limits() {
+        for path in ["/svc/Unary", "/svc/UnaryView"] {
+            let without = outcome(path, &[Arc::new(ReplaceOverLimit)]).await;
+            // "known", the replacement's value, has 5 bytes.
+            assert_eq!(without.as_ref().map(length_of), Ok(5), "{path}");
+            let with = outcome(path, &[Arc::new(ReplaceOverLimit), Arc::new(Validate)]).await;
+            assert_eq!(with, without, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replacement_after_reflecting_drops_the_cached_view() {
+        let sent = send(post("/svc/UnaryView"), vec![], vec![Arc::new(Replace)]).await;
+        assert_eq!(sent.seen, [REQUEST, RESPONSE]);
+        assert_eq!(sent.request_values, ["hi"]);
+        // The view handler sees the replacement, not the view the recorder
+        // cached.
+        assert_eq!(length_of(&sent.body), 5);
     }
 }

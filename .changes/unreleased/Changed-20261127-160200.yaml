@@ -1,0 +1,7 @@
+kind: Changed
+body: |-
+    **View handlers decode a request replaced with `set_message` without the
+    configured `Limits`,** as owned handlers and `Payload::view` already did.
+    Only buffa's default recursion limit applies, and a replacement that
+    doesn't decode fails with `internal` instead of `invalid_argument`.
+time: 2026-11-27T16:02:00.000000000+00:00

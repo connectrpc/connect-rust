@@ -206,6 +206,7 @@ jobs:
             examples/eliza/src/generated \
             examples/multiservice/src/generated \
             benches/rpc/src/generated \
+            tests/reflect/src/generated \
             connectrpc-health/src/generated \
             connectrpc-reflection/src/generated \
             connectrpc-types/src/generated; then

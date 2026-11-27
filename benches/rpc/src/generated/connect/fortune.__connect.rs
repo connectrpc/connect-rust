@@ -262,18 +262,14 @@ impl<T: FortuneService> ::connectrpc::Dispatcher for FortuneServiceServer<T> {
             "GetFortunes" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::fortune::v1::GetFortunesRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::fortune::v1::__buffa::view::GetFortunesRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::fortune::v1::__buffa::view::GetFortunesRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::fortune::v1::GetFortunesRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.get_fortunes(ctx, req)
                         .await?
                         .encode::<crate::proto::fortune::v1::GetFortunesResponse>(format)
@@ -286,7 +282,7 @@ impl<T: FortuneService> ::connectrpc::Dispatcher for FortuneServiceServer<T> {
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path

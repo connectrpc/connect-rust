@@ -218,6 +218,12 @@ tasks:
     cmds:
       - buf generate
 
+  test:reflect:generate:
+    desc: Regenerate reflection test Rust code from protos
+    dir: "{{.ROOT_DIR}}/tests/reflect"
+    cmds:
+      - buf generate
+
   example:multiservice:server:
     desc: Run the multi-service server (greet, math, well-known types)
     cmds:
@@ -503,6 +509,7 @@ tasks:
       - task: example:multiservice:generate
       - task: conformance:generate
       - task: bench:generate
+      - task: test:reflect:generate
       - task: connectrpc-health:generate
       - task: connectrpc-reflection:generate
       - task: connectrpc-types:generate

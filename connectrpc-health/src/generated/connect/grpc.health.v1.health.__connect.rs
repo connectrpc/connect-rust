@@ -340,18 +340,14 @@ impl<T: Health> ::connectrpc::Dispatcher for HealthServer<T> {
             "Check" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::grpc::health::v1::HealthCheckRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::grpc::health::v1::__buffa::view::HealthCheckRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::grpc::health::v1::__buffa::view::HealthCheckRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::grpc::health::v1::HealthCheckRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.check(ctx, req)
                         .await?
                         .encode::<
@@ -366,7 +362,7 @@ impl<T: Health> ::connectrpc::Dispatcher for HealthServer<T> {
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path
@@ -378,18 +374,14 @@ impl<T: Health> ::connectrpc::Dispatcher for HealthServer<T> {
             "Watch" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::grpc::health::v1::HealthCheckRequest,
-                    >(request, format)?;
-                    let req: crate::proto::grpc::health::v1::__buffa::view::HealthCheckRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::grpc::health::v1::__buffa::view::HealthCheckRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::grpc::health::v1::HealthCheckRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     let resp = svc.watch(ctx, req).await?;
                     ::std::result::Result::Ok(
                         resp

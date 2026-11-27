@@ -112,6 +112,21 @@ pub struct Options {
     /// that feed one crate and cover the same protos — each run emits its
     /// own copy of the impls (E0119).
     pub encodable_impls: EncodableImpls,
+
+    /// Record every method's request and response types, including
+    /// extern-mapped types and all [`generate_services`] output, so
+    /// interceptors can read them with connectrpc's
+    /// `Spec::reflect_request` and `reflect_response` (default:
+    /// `false`, plugin opt `reflect_all_message_types`). Without it,
+    /// [`generate_files`] records only the types it generates with vtable
+    /// reflection, gated on the same crate feature as that reflection, if
+    /// any.
+    ///
+    /// Every request and response type's view must then implement buffa's
+    /// `ReflectMessage`, even if your crate doesn't enable connectrpc's
+    /// `reflect` feature, since another crate in the build can enable it. For
+    /// the well-known types, enable `buffa-types`' `reflect` feature.
+    pub reflect_all_message_types: bool,
 }
 
 /// Which messages get generated `::connectrpc::Encodable` view impl
@@ -137,6 +152,7 @@ impl Default for Options {
             gate_client_feature: false,
             client_feature_name: "client".into(),
             encodable_impls: EncodableImpls::default(),
+            reflect_all_message_types: false,
         }
     }
 }
@@ -197,6 +213,7 @@ fn emit_service_files(
         gate_client_feature: options.gate_client_feature,
         client_feature_name: client_feature_name.to_string(),
         all_message_encodable_impls: options.encodable_impls == EncodableImpls::AllMessages,
+        reflect_all_message_types: options.reflect_all_message_types,
         ..BatchState::default()
     };
     for file_name in file_to_generate {
@@ -596,6 +613,9 @@ pub fn generate_services(
 ///   struct and its `impl` block with `#[cfg(feature = "client")]`.
 /// - `gate_client_feature=<name>` — same gate, but use `<name>` as the
 ///   Cargo feature instead of `client`.
+/// - `reflect_all_message_types` — record every method's request and
+///   response types, including ones generated elsewhere. See
+///   [`Options::reflect_all_message_types`].
 /// - `encodable_impls=all_messages` — emit the `::connectrpc::Encodable`
 ///   view impl pair for every message defined in each targeted proto, not
 ///   only for RPC output types, and emit a companion file even for protos
@@ -712,6 +732,7 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                     "no_json" => options.buffa.generate_json = false,
                     "no_register_fn" => options.buffa.emit_register_fn = false,
                     "gate_client_feature" => options.gate_client_feature = true,
+                    "reflect_all_message_types" => options.reflect_all_message_types = true,
                     _ => {
                         return Err(anyhow::anyhow!(
                             "unknown plugin option: {opt:?}. Supported: \
@@ -720,7 +741,7 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                              {mem}=<bytes|unlimited>, \
                              file_per_package, strict_utf8_mapping, no_json, \
                              no_register_fn, gate_client_feature, \
-                             gate_client_feature=<name>",
+                             gate_client_feature=<name>, reflect_all_message_types",
                             mem = buffa_codegen::ELEMENT_MEMORY_LIMIT_OPT
                         ));
                     }
@@ -882,6 +903,35 @@ impl<'a> TypeResolver<'a> {
         Ok(rust_path_to_tokens(&path))
     }
 
+    /// The message type to record, or `None` if its view may not implement
+    /// buffa's `ReflectMessage`; see [`Options::reflect_all_message_types`].
+    fn reflected_type(
+        &self,
+        proto_fqn: &str,
+        current_package: &str,
+        reflect_all: bool,
+    ) -> Result<Option<RecordedType>> {
+        let config = self.ctx.config;
+        let generated_here =
+            !self.require_extern && config.generate_reflection && config.generate_reflection_vtable;
+        if !reflect_all && !generated_here {
+            return Ok(None);
+        }
+        let path = self.resolve_path(proto_fqn, current_package)?;
+        let local = !path.starts_with("::") && !path.starts_with("crate::");
+        if !reflect_all && !local {
+            return Ok(None);
+        }
+        // buffa gates the view's `ReflectMessage` impl on this feature.
+        let gated = config.gate_impls_on_crate_features || config.gate_reflect_on_crate_feature;
+        let feature =
+            (generated_here && local && gated).then(|| config.feature_gate_names.reflect.clone());
+        Ok(Some(RecordedType {
+            path: rust_path_to_tokens(&path),
+            feature,
+        }))
+    }
+
     /// Resolve a proto FQN to its **view** Rust type-path tokens.
     ///
     /// Under buffa's `__buffa::` ancillary tree, view types live at
@@ -1002,6 +1052,8 @@ struct BatchState {
     /// it propagates through the per-file emission loop without changing
     /// every helper's signature.
     all_message_encodable_impls: bool,
+    /// Mirrors [`Options::reflect_all_message_types`].
+    reflect_all_message_types: bool,
 }
 
 impl BatchState {
@@ -1981,7 +2033,25 @@ methods (`msg.name()`) or `.view()`, or convert with `.to_owned_message()`."#
     // dispatcher threads into `RequestContext::spec`, that generated client
     // methods pass to `call_*` (with `origin` flipped to `Client`), and that
     // user code can reference directly.
-    let spec_consts = generate_spec_consts(&full_service_name, service);
+    let message_types = service
+        .method
+        .iter()
+        .map(|m| {
+            Ok(MessageTypes {
+                request: resolver.reflected_type(
+                    m.input_type.as_deref().unwrap_or(""),
+                    package,
+                    batch.reflect_all_message_types,
+                )?,
+                response: resolver.reflected_type(
+                    m.output_type.as_deref().unwrap_or(""),
+                    package,
+                    batch.reflect_all_message_types,
+                )?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let spec_consts = generate_spec_consts(&full_service_name, service, &message_types);
 
     Ok(quote! {
         // -----------------------------------------------------------------------------
@@ -2090,21 +2160,39 @@ fn method_spec_const_ident(service: &ServiceDescriptorProto, method_name: &str) 
     )
 }
 
+/// A message type to record on a method's `Spec`, and the crate feature
+/// that gates its view's `ReflectMessage` impl, if any.
+struct RecordedType {
+    path: TokenStream,
+    feature: Option<String>,
+}
+
+/// The message types to record on a method's `Spec`, where known; see
+/// `TypeResolver::reflected_type`.
+#[derive(Default)]
+struct MessageTypes {
+    request: Option<RecordedType>,
+    response: Option<RecordedType>,
+}
+
 /// Emit one `pub const … : ::connectrpc::Spec` per method.
 ///
-/// Each constant captures the method's procedure path, stream type, and
-/// idempotency level, constructed via `Spec::server(...)`. It is the single
-/// source of a method's static facts: the dispatcher surfaces it on
-/// `RequestContext::spec`, and generated client methods pass the same
-/// constant with `origin` flipped to `Client`.
+/// Each constant captures the method's procedure path, stream type,
+/// idempotency level and any recorded message types, constructed via
+/// `Spec::server(...)`. It is the single source of a method's static facts:
+/// the dispatcher surfaces it on `RequestContext::spec`, and generated client
+/// methods pass the same constant with `origin` flipped to `Client`.
+/// `message_types` has one entry per method, in order.
 fn generate_spec_consts(
     full_service_name: &str,
     service: &ServiceDescriptorProto,
+    message_types: &[MessageTypes],
 ) -> Vec<TokenStream> {
     service
         .method
         .iter()
-        .map(|m| {
+        .zip(message_types)
+        .map(|(m, types)| {
             let method_name = m.name.as_deref().unwrap_or("");
             let spec_const = method_spec_const_ident(service, method_name);
             let procedure = format!("/{full_service_name}/{method_name}");
@@ -2131,11 +2219,53 @@ fn generate_spec_consts(
                  [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with \
                  [`Spec::same_method`](::connectrpc::Spec::same_method))."
             ));
+            let base = quote! {
+                ::connectrpc::Spec::server(#procedure, #stream_type)
+                    .with_idempotency_level(#idempotency_level)
+            };
+            let gated = [&types.request, &types.response]
+                .into_iter()
+                .any(|ty| ty.as_ref().is_some_and(|ty| ty.feature.is_some()));
+            if gated {
+                let record = |method: TokenStream, ty: &Option<RecordedType>| {
+                    ty.as_ref().map(|RecordedType { path, feature }| {
+                        let cfg = feature
+                            .as_deref()
+                            .map(|feature| quote! { #[cfg(feature = #feature)] });
+                        quote! {
+                            #cfg
+                            let spec = spec.#method(::connectrpc::reflect::MessageType::of::<#path>());
+                        }
+                    })
+                };
+                let request = record(quote!(with_request_type), &types.request);
+                let response = record(quote!(with_response_type), &types.response);
+                // Rebind `spec` because `#[cfg]` can't go on one call in a
+                // chain.
+                return quote! {
+                    #doc
+                    #[allow(clippy::let_and_return)]
+                    pub const #spec_const: ::connectrpc::Spec = {
+                        let spec = #base;
+                        #request
+                        #response
+                        spec
+                    };
+                };
+            }
+            let with_request_type = types.request.as_ref().map(|ty| {
+                let path = &ty.path;
+                quote! { .with_request_type(::connectrpc::reflect::MessageType::of::<#path>()) }
+            });
+            let with_response_type = types.response.as_ref().map(|ty| {
+                let path = &ty.path;
+                quote! { .with_response_type(::connectrpc::reflect::MessageType::of::<#path>()) }
+            });
             quote! {
                 #doc
-                pub const #spec_const: ::connectrpc::Spec =
-                    ::connectrpc::Spec::server(#procedure, #stream_type)
-                        .with_idempotency_level(#idempotency_level);
+                pub const #spec_const: ::connectrpc::Spec = #base
+                    #with_request_type
+                    #with_response_type;
             }
         })
         .collect()
@@ -2209,7 +2339,7 @@ fn generate_service_server(
         let stream_decode = {
             let input_fqn = m.input_type.as_deref().unwrap_or("");
             let input_owned = resolver.rust_type(input_fqn, package)?;
-            quote! { ::connectrpc::dispatcher::codegen::decode_message_request_stream::<#input_owned>(requests, format, ctx.decode_options().clone()) }
+            quote! { ::connectrpc::dispatcher::codegen::decode_message_request_stream::<#input_owned>(requests) }
         };
 
         if cs && ss {
@@ -2239,19 +2369,17 @@ fn generate_service_server(
             // Server streaming
             let input_fqn = m.input_type.as_deref().unwrap_or("");
             let input_owned = resolver.rust_type(input_fqn, package)?;
-            let call_handler = quote! {
-                let req = ::connectrpc::ServiceRequest::<#input_owned>::from_parts(&req, &body);
-                let resp = svc.#method_snake(ctx, req).await?;
-            };
             call_ss_arms.push(quote! {
                 #method_name => {
                     let svc = ::std::sync::Arc::clone(&self.inner);
                     ::std::boxed::Box::pin(async move {
-                        // The normalized body is owned by this future; the handler
-                        // borrows from it until it returns the response stream.
-                        let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<#input_owned>(request, format)?;
-                        let req: #input_view<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(&body, ctx.decode_options())?;
-                        #call_handler
+                        // Reuses the view an interceptor decoded with
+                        // `RequestContext::reflect_request`, if any. This future
+                        // owns the view, and the handler borrows from it until it
+                        // returns the response stream.
+                        let req = ::connectrpc::dispatcher::codegen::take_request_view::<#input_view<'static>>(request)?;
+                        let req = ::connectrpc::ServiceRequest::<#input_owned>::from_parts(req.reborrow(), req.bytes());
+                        let resp = svc.#method_snake(ctx, req).await?;
                         ::std::result::Result::Ok(resp.map_body(|s| ::connectrpc::dispatcher::codegen::encode_response_stream::<#output_type, _, _>(s, format)))
                     })
                 }
@@ -2260,23 +2388,17 @@ fn generate_service_server(
             // Unary
             let input_fqn = m.input_type.as_deref().unwrap_or("");
             let input_owned = resolver.rust_type(input_fqn, package)?;
-            let call_handler = quote! {
-                let req = ::connectrpc::ServiceRequest::<#input_owned>::from_parts(&req, &body);
-                svc.#method_snake(ctx, req).await?.encode::<#output_type>(format)
-            };
             call_unary_arms.push(quote! {
                 #method_name => {
                     let svc = ::std::sync::Arc::clone(&self.inner);
                     ::std::boxed::Box::pin(async move {
-                        // Generated handlers are view-based, so the owned-message
-                        // cache an interceptor may have populated cannot be reused.
-                        // `encoded()` returns the (post-replacement) wire bytes —
-                        // a cheap `Bytes` clone for the common no-replacement case.
-                        // The normalized body is owned by this future; the handler
-                        // borrows from it for the duration of the call.
-                        let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<#input_owned>(request.encoded()?, format)?;
-                        let req: #input_view<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(&body, ctx.decode_options())?;
-                        #call_handler
+                        // Reuses the view an interceptor decoded with
+                        // `RequestContext::reflect_request`, if any. This future
+                        // owns the view, and the handler borrows from it for the
+                        // call.
+                        let req = ::connectrpc::dispatcher::codegen::take_request_view::<#input_view<'static>>(request)?;
+                        let req = ::connectrpc::ServiceRequest::<#input_owned>::from_parts(req.reborrow(), req.bytes());
+                        svc.#method_snake(ctx, req).await?.encode::<#output_type>(format)
                     })
                 }
             });
@@ -2354,7 +2476,7 @@ fn generate_service_server(
                 &self,
                 path: &str,
                 ctx: ::connectrpc::RequestContext,
-                request: ::buffa::bytes::Bytes,
+                request: ::connectrpc::Payload,
                 format: ::connectrpc::CodecFormat,
             ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
                 let ::std::option::Option::Some(method) = path.strip_prefix(#path_prefix) else {
@@ -4745,6 +4867,190 @@ mod tests {
         generate(&request).expect("no_register_fn should be a recognized plugin option");
     }
 
+    /// Which message types are recorded on the generated `*_SPEC` constants.
+    mod reflect_all_message_types {
+        use super::*;
+
+        const LOCAL: &str = ".example.v1.PingReq";
+        const WKT: &str = ".google.protobuf.Empty";
+
+        fn files(input: &str) -> Vec<FileDescriptorProto> {
+            let wkt = FileDescriptorProto {
+                name: Some("google/protobuf/empty.proto".into()),
+                package: Some("google.protobuf".into()),
+                message_type: vec![DescriptorProto {
+                    name: Some("Empty".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let svc = minimal_file(
+                Some("example.v1"),
+                input,
+                ".example.v1.PingResp",
+                &["PingReq", "PingResp"],
+            );
+            vec![wkt, svc]
+        }
+
+        /// Output of `generate_files`, the `connectrpc-build` layout.
+        fn unified(input: &str, configure: impl FnOnce(&mut Options)) -> String {
+            let mut options = Options::default();
+            configure(&mut options);
+            generate_files(&files(input), &["ping.proto".into()], &options)
+                .unwrap()
+                .iter()
+                .map(|f| f.content.as_str())
+                .collect()
+        }
+
+        /// Output of `protoc-gen-connect-rust` with the plugin options in
+        /// `parameter`.
+        fn plugin(input: &str, parameter: &str) -> String {
+            let request = CodeGeneratorRequest {
+                parameter: Some(parameter.into()),
+                file_to_generate: vec!["ping.proto".into()],
+                proto_file: files(input),
+                ..Default::default()
+            };
+            generate(&request)
+                .unwrap()
+                .file
+                .iter()
+                .filter_map(|f| f.content.as_deref())
+                .collect()
+        }
+
+        fn reflection(options: &mut Options) {
+            options.buffa.generate_reflection = true;
+            options.buffa.generate_reflection_vtable = true;
+        }
+
+        /// Counts the `with_request_type` and `with_response_type` calls in
+        /// `out`.
+        fn calls(out: &str) -> (usize, usize) {
+            (
+                out.matches("with_request_type(").count(),
+                out.matches("with_response_type(").count(),
+            )
+        }
+
+        /// The `PING_SERVICE_PING_SPEC` constant in `out`, up to `end`.
+        fn spec_const<'a>(out: &'a str, end: &str) -> &'a str {
+            let start = out
+                .find("pub const PING_SERVICE_PING_SPEC")
+                .expect("the Spec constant");
+            &out[start..start + out[start..].find(end).unwrap()]
+        }
+
+        #[test]
+        fn recorded_for_types_generated_with_reflection() {
+            let out = unified(LOCAL, reflection);
+            assert_eq!(calls(&out), (1, 1), "{out}");
+            let spec = spec_const(&out, ";");
+            for ty in [
+                "MessageType::of::<PingReq>()",
+                "MessageType::of::<PingResp>()",
+            ] {
+                assert!(spec.contains(ty), "missing {ty}: {spec}");
+            }
+        }
+
+        #[test]
+        fn not_recorded_without_reflection() {
+            assert_eq!(calls(&unified(LOCAL, |_| {})), (0, 0));
+        }
+
+        #[test]
+        fn not_recorded_with_bridge_reflection() {
+            let out = unified(LOCAL, |options| options.buffa.generate_reflection = true);
+            assert_eq!(calls(&out), (0, 0), "{out}");
+        }
+
+        #[test]
+        fn recorded_under_the_reflect_feature_when_reflection_is_gated() {
+            let gates: [fn(&mut Options); 2] = [
+                |options| options.buffa.gate_reflect_on_crate_feature = true,
+                |options| options.buffa.gate_impls_on_crate_features = true,
+            ];
+            for gate in gates {
+                let out = unified(LOCAL, |options| {
+                    reflection(options);
+                    options.buffa.feature_gate_names.reflect = "my-reflect".into();
+                    gate(options);
+                });
+                assert_eq!(calls(&out), (1, 1), "{out}");
+                let spec = spec_const(&out, "};");
+                assert_eq!(
+                    spec.matches("#[cfg(feature = \"my-reflect\")]").count(),
+                    2,
+                    "{spec}"
+                );
+                for ty in [
+                    "MessageType::of::<PingReq>()",
+                    "MessageType::of::<PingResp>()",
+                ] {
+                    assert!(spec.contains(ty), "missing {ty}: {spec}");
+                }
+            }
+        }
+
+        #[test]
+        fn extern_type_recorded_ungated_when_reflection_is_gated() {
+            let out = unified(WKT, |options| {
+                reflection(options);
+                options.buffa.gate_reflect_on_crate_feature = true;
+                options.reflect_all_message_types = true;
+            });
+            let spec = spec_const(&out, "};");
+            assert!(
+                spec.contains("buffa_types::google::protobuf::Empty"),
+                "{spec}"
+            );
+            assert!(spec.contains("MessageType::of::<PingResp>()"), "{spec}");
+            // The one `#[cfg]` sits between the request and response calls.
+            assert_eq!(spec.matches("#[cfg(").count(), 1, "{spec}");
+            let request = spec.find("with_request_type(").expect("request type");
+            let cfg = spec.find("#[cfg(feature = \"reflect\")]").expect("cfg");
+            let response = spec.find("with_response_type(").expect("response type");
+            assert!(request < cfg && cfg < response, "{spec}");
+        }
+
+        #[test]
+        fn extern_request_type_is_skipped_but_local_response_is_recorded() {
+            let out = unified(WKT, reflection);
+            assert_eq!(calls(&out), (0, 1), "{out}");
+        }
+
+        #[test]
+        fn not_recorded_by_the_plugin() {
+            let out = plugin(LOCAL, "buffa_module=crate::proto");
+            assert_eq!(calls(&out), (0, 0), "{out}");
+        }
+
+        #[test]
+        fn option_records_extern_types() {
+            let out = unified(WKT, |options| options.reflect_all_message_types = true);
+            assert_eq!(calls(&out), (1, 1), "{out}");
+            assert!(
+                out.contains("buffa_types::google::protobuf::Empty"),
+                "{out}"
+            );
+        }
+
+        #[test]
+        fn plugin_option_records_types() {
+            let out = plugin(LOCAL, "buffa_module=crate::proto,reflect_all_message_types");
+            assert_eq!(calls(&out), (1, 1), "{out}");
+            for ty in [
+                "crate::proto::example::v1::PingReq",
+                "crate::proto::example::v1::PingResp",
+            ] {
+                assert!(out.contains(ty), "missing {ty}: {out}");
+            }
+        }
+    }
+
     /// Format `generate_service` output for a single-service file using
     /// the local `minimal_file` fixture. `gate_client_feature` selects
     /// whether the opt-in cfg attr is emitted; shared by the `*_client_*`
@@ -5934,29 +6240,37 @@ mod tests {
     #[test]
     fn stubs_resolve_only_their_own_names() {
         let file = four_shape_file("ZzSvc", "ZzReq", "ZzResp");
-        let config = buffa_codegen::CodeGenConfig::default();
+        // Cover the `*_SPEC` forms that reflection and its feature gate emit.
+        let mut reflecting = buffa_codegen::CodeGenConfig::default();
+        reflecting.generate_reflection = true;
+        reflecting.generate_reflection_vtable = true;
+        let mut gated = reflecting.clone();
+        gated.gate_reflect_on_crate_feature = true;
         let targets = ["pkg.proto".to_string()];
-        let resolver = TypeResolver::new(std::slice::from_ref(&file), &targets, &config, false);
-        let mut batch = BatchState {
-            all_message_encodable_impls: true,
-            ..BatchState::default()
-        };
-        let code = generate_connect_services(&file, &resolver, &mut batch).unwrap();
+        for config in [buffa_codegen::CodeGenConfig::default(), reflecting, gated] {
+            let resolver = TypeResolver::new(std::slice::from_ref(&file), &targets, &config, false);
+            let mut batch = BatchState {
+                all_message_encodable_impls: true,
+                ..BatchState::default()
+            };
+            let code = generate_connect_services(&file, &resolver, &mut batch).unwrap();
 
-        let mut idents = std::collections::BTreeSet::new();
-        scope_resolved_idents(code, &mut idents);
-        // The fixture's own names, and what is derived from them.
-        idents.retain(|name| !name.contains("Zz") && !name.starts_with("ZZ_"));
-        // `Output` is the binding in `Future<Output = …>`, which is looked up
-        // in the trait. `__buffa` is the module buffa reserves in each package.
-        for declared in ["Output", "__buffa"].iter().chain(&GENERIC_PARAMS) {
-            idents.remove(*declared);
+            let mut idents = std::collections::BTreeSet::new();
+            scope_resolved_idents(code, &mut idents);
+            // The fixture's own names, and what is derived from them.
+            idents.retain(|name| !name.contains("Zz") && !name.starts_with("ZZ_"));
+            // `Output` is the binding in `Future<Output = …>`, which is looked
+            // up in the trait. `__buffa` is the module buffa reserves in each
+            // package.
+            for declared in ["Output", "__buffa"].iter().chain(&GENERIC_PARAMS) {
+                idents.remove(*declared);
+            }
+            assert!(
+                idents.is_empty(),
+                "{idents:?} can be shadowed in the module that includes the stubs: write a \
+                 `::`-rooted path, or list a new generic parameter in GENERIC_PARAMS"
+            );
         }
-        assert!(
-            idents.is_empty(),
-            "{idents:?} can be shadowed in the module that includes the stubs: write a \
-             `::`-rooted path, or list a new generic parameter in GENERIC_PARAMS"
-        );
     }
 
     #[test]
@@ -6083,7 +6397,10 @@ mod tests {
             "ECHO_SERVICE_SAY_SPEC"
         );
 
-        let consts = generate_spec_consts("pkg.EchoService", &service);
+        let message_types: Vec<MessageTypes> = std::iter::repeat_with(MessageTypes::default)
+            .take(4)
+            .collect();
+        let consts = generate_spec_consts("pkg.EchoService", &service, &message_types);
         assert_eq!(consts.len(), 4, "one const per method");
 
         let render = |ts: &TokenStream| {

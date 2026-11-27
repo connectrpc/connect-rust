@@ -124,7 +124,7 @@ where
 ///
 /// `message` borrows the cached owned decode; `view` returns a fresh
 /// self-contained [`OwnedView`] (a [`Bytes`] refcount bump, not a copy)
-/// because a zero-copy view cannot be stored in the type-erased cache.
+/// on every call.
 ///
 /// `Payload` is intentionally not `Clone`: a clone would either drop the
 /// decode cache (surprising) or duplicate it (defeating the laziness).
@@ -135,10 +135,64 @@ pub struct Payload {
     bytes: Bytes,
     format: CodecFormat,
     decoded: OnceLock<Box<dyn AnyMessage>>,
+    /// A view decoded by `cached_view`. `take_view` returns it, and `message`
+    /// and `take_message` convert it to an owned message.
+    #[cfg(feature = "reflect")]
+    decoded_view: OnceLock<Box<dyn ErasedView>>,
     /// Boxed so a payload without a replacement (the server fast path)
     /// carries one pointer, not the message box plus its encode memo.
     replaced: Option<Box<Replacement>>,
     decode_options: buffa::DecodeOptions,
+}
+
+/// Counts a message parse, for the `__decode-count` feature.
+fn count_decode() {
+    #[cfg(any(test, feature = "__decode-count"))]
+    crate::__decode_count::add();
+}
+
+/// A view decoded by `Payload::cached_view`, with its type erased.
+#[cfg(feature = "reflect")]
+trait ErasedView: Send + Sync {
+    /// Borrow the view as `dyn Any` for downcasting.
+    fn as_any(&self) -> &dyn Any;
+    /// Convert the boxed view into a `Box<dyn Any>` for owned downcasting.
+    fn into_any(self: Box<Self>) -> Box<dyn Any>;
+    /// The concrete view type's name, for diagnostics.
+    fn type_name(&self) -> &'static str;
+    /// The view converted to its owned message, without decoding.
+    fn to_owned_any(&self) -> Box<dyn Any>;
+}
+
+#[cfg(feature = "reflect")]
+impl<V> ErasedView for OwnedView<V>
+where
+    V: MessageView<'static> + Send + Sync + 'static,
+    V::Owned: 'static,
+{
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        std::any::type_name::<V>()
+    }
+
+    fn to_owned_any(&self) -> Box<dyn Any> {
+        Box::new(self.to_owned_message())
+    }
+}
+
+/// The error for reading a payload as a different type than its cached view.
+#[cfg(feature = "reflect")]
+fn viewed_as(cached: &str, wanted: &str) -> ConnectError {
+    ConnectError::internal(format!(
+        "payload was previously viewed as a {cached}, not a {wanted}"
+    ))
 }
 
 /// A message set by [`Payload::set_message`] / [`Payload::from_message`],
@@ -166,6 +220,8 @@ impl Payload {
             bytes,
             format,
             decoded: OnceLock::new(),
+            #[cfg(feature = "reflect")]
+            decoded_view: OnceLock::new(),
             replaced: None,
             decode_options: buffa::DecodeOptions::new(),
         }
@@ -230,11 +286,12 @@ impl Payload {
         })
     }
 
-    /// Attach the decode limits a typed accessor should honour.
+    /// Attach the decode limits that typed accessors and dispatch honour.
     ///
-    /// The server sets this from its [`Limits`](crate::Limits); a payload
-    /// built anywhere else decodes under buffa's defaults.
-    #[doc(hidden)] // set by the service from its configured `Limits`
+    /// The service sets this from its [`Limits`](crate::Limits). A custom
+    /// transport or interceptor that builds a payload from peer bytes should
+    /// pass `ctx.decode_options().clone()`. Without it, the payload decodes
+    /// under buffa's defaults.
     #[must_use]
     pub fn with_decode_options(mut self, options: buffa::DecodeOptions) -> Self {
         self.decode_options = options;
@@ -242,7 +299,6 @@ impl Payload {
     }
 
     /// The decode limits this payload's typed accessors honour.
-    #[doc(hidden)]
     #[must_use]
     pub fn decode_options(&self) -> &buffa::DecodeOptions {
         &self.decode_options
@@ -269,7 +325,9 @@ impl Payload {
     /// Decode and cache the body as an owned `M`, returning a borrow.
     ///
     /// The decode runs at most once per `Payload`; subsequent calls
-    /// return the cached value. If a replacement has been set with
+    /// return the cached value. A view cached by
+    /// `RequestContext::reflect_request` or `reflect_response` is converted
+    /// instead of decoded. If a replacement has been set with
     /// [`set_message`](Payload::set_message), that is returned instead.
     ///
     /// # Errors
@@ -279,7 +337,8 @@ impl Payload {
     ///   bug.
     /// - [`internal`](ConnectError::internal) if a replacement set with
     ///   [`set_message`](Payload::set_message) is not an `M`, or if a
-    ///   prior `message::<N>()` cached a different type than `M` — both
+    ///   prior `message::<N>()`, `RequestContext::reflect_request`, or
+    ///   `reflect_response` cached a different type than `M` — all
     ///   are server-side programming errors (interceptors and handlers
     ///   for the same RPC must agree on the message types), and the cache
     ///   holds whichever type decoded first.
@@ -304,9 +363,17 @@ impl Payload {
         // (a caller-side type bug), only the winner's type is cached and
         // the other caller gets the wrong-type error below.
         if self.decoded.get().is_none() {
-            let m: M = match self.format {
-                CodecFormat::Proto => decode_proto_with_options(&self.bytes, &self.decode_options)?,
-                CodecFormat::Json => decode_json(&self.bytes)?,
+            let m: M = match self.owned_from_view() {
+                Some(m) => m?,
+                None => {
+                    count_decode();
+                    match self.format {
+                        CodecFormat::Proto => {
+                            decode_proto_with_options(&self.bytes, &self.decode_options)?
+                        }
+                        CodecFormat::Json => decode_json(&self.bytes)?,
+                    }
+                }
             };
             let _ = self.decoded.set(Box::new(m));
         }
@@ -329,7 +396,9 @@ impl Payload {
     /// [`message`](Payload::message) — and the cached value is an `M`,
     /// it is moved out: no second decode, no clone. If a replacement was
     /// set with [`set_message`](Payload::set_message), it is moved out
-    /// instead. Otherwise the wire bytes are decoded fresh.
+    /// instead. If the body was viewed with `RequestContext::reflect_request`
+    /// or `reflect_response`, the view is converted to an `M`. Otherwise the
+    /// wire bytes are decoded fresh.
     ///
     /// The dispatch path uses this to hand the request to the handler
     /// without re-decoding bytes an interceptor already decoded. Because
@@ -351,15 +420,40 @@ impl Payload {
     /// - [`invalid_argument`](ConnectError::invalid_argument) if there is
     ///   no cache and the wire bytes fail to decode as `M` — peer-supplied
     ///   data, not a server bug.
-    /// - [`internal`](ConnectError::internal) if a cached decode or a
-    ///   replacement set with [`set_message`](Payload::set_message) is not
-    ///   an `M` — a server-side type bug.
+    /// - [`internal`](ConnectError::internal) if a cached decode, a view
+    ///   cached by `RequestContext::reflect_request` or `reflect_response`,
+    ///   or a replacement set with [`set_message`](Payload::set_message) is
+    ///   not an `M` — a server-side type bug.
     pub fn take_message<M>(self) -> Result<M, ConnectError>
     where
         // Unlike `message()`, this never *populates* the cache, so it
         // does not need `M: JsonSerialize` (the bound `message()` carries to
         // box `M` as `dyn AnyMessage`). It only reads the cache or
         // decodes fresh.
+        M: Message + JsonDeserialize + 'static,
+    {
+        self.take_message_with(decode_proto_with_options::<M>)
+    }
+
+    /// Like [`take_message`](Self::take_message), but a request body that
+    /// exceeds the element memory limit fails with an error that names the
+    /// [`Limits`](crate::Limits) setting to raise.
+    pub(crate) fn take_request_message<M>(self) -> Result<M, ConnectError>
+    where
+        M: Message + JsonDeserialize + 'static,
+    {
+        self.take_message_with(|bytes, options| {
+            options
+                .decode_from_slice(bytes)
+                .map_err(|e| crate::handler::decode_request_error(&e))
+        })
+    }
+
+    fn take_message_with<M>(
+        self,
+        decode_proto: fn(&[u8], &buffa::DecodeOptions) -> Result<M, ConnectError>,
+    ) -> Result<M, ConnectError>
+    where
         M: Message + JsonDeserialize + 'static,
     {
         if let Some(replaced) = self.replaced {
@@ -377,6 +471,11 @@ impl Payload {
                     ))
                 });
         }
+        if self.decoded.get().is_none()
+            && let Some(m) = self.owned_from_view()
+        {
+            return m;
+        }
         if let Some(cached) = self.decoded.into_inner() {
             let type_name = cached.type_name();
             return cached.into_any().downcast::<M>().map(|b| *b).map_err(|_| {
@@ -387,8 +486,9 @@ impl Payload {
                 ))
             });
         }
+        count_decode();
         match self.format {
-            CodecFormat::Proto => decode_proto_with_options(&self.bytes, &self.decode_options),
+            CodecFormat::Proto => decode_proto(&self.bytes, &self.decode_options),
             CodecFormat::Json => decode_json(&self.bytes),
         }
     }
@@ -440,6 +540,7 @@ impl Payload {
                 CodecFormat::Proto => self.encoded()?,
                 CodecFormat::Json => replaced.message.encode(CodecFormat::Proto)?,
             };
+            count_decode();
             return OwnedView::decode(bytes).map_err(|e| {
                 ConnectError::internal(format!("failed to decode replacement as view: {e}"))
             });
@@ -449,6 +550,7 @@ impl Payload {
                 "Payload::view requires a proto-encoded wire; use Payload::message for JSON",
             ));
         }
+        count_decode();
         OwnedView::decode_with_options(self.bytes.clone(), &self.decode_options).map_err(|e| {
             ConnectError::invalid_argument(format!("failed to decode payload as view: {e}"))
         })
@@ -469,6 +571,155 @@ impl Payload {
         // so a stale cache would never be visible — this is purely a
         // memory concern.
         self.decoded.take();
+        // Drop the cached view too, since `take_view` checks it before
+        // `replaced`.
+        #[cfg(feature = "reflect")]
+        self.decoded_view.take();
+    }
+
+    /// Decode the body as the view `V` and cache it for
+    /// [`take_view`](Self::take_view). A request decodes as `take_view` would
+    /// decode it. A response decodes under buffa's default recursion limit
+    /// only, ignoring the payload's decode options.
+    ///
+    /// # Errors
+    ///
+    /// - [`invalid_argument`](ConnectError::invalid_argument) if request wire
+    ///   bytes don't decode as `V`.
+    /// - [`internal`](ConnectError::internal) if a response or replacement
+    ///   doesn't decode, or if the payload was already viewed as another type.
+    #[cfg(feature = "reflect")]
+    pub(crate) fn cached_view<V>(
+        &self,
+        direction: crate::reflect::Direction,
+    ) -> Result<&OwnedView<V>, ConnectError>
+    where
+        V: MessageView<'static> + Send + Sync + 'static,
+        V::Owned: Message + JsonDeserialize,
+    {
+        // Probe-then-set, as in `message()`.
+        if self.decoded_view.get().is_none() {
+            let view = match direction {
+                crate::reflect::Direction::Request => self.decode_view::<V>()?,
+                crate::reflect::Direction::Response => self.decode_built_view::<V>("response")?,
+            };
+            let _ = self.decoded_view.set(Box::new(view));
+        }
+        let cached = self
+            .decoded_view
+            .get()
+            .expect("decoded_view populated above");
+        cached
+            .as_any()
+            .downcast_ref::<OwnedView<V>>()
+            .ok_or_else(|| viewed_as(cached.type_name(), std::any::type_name::<V>()))
+    }
+
+    /// Take the view cached by `cached_view`, or decode the body as `V`.
+    /// A replacement set with [`set_message`](Payload::set_message) decodes
+    /// under buffa's default recursion limit only.
+    ///
+    /// # Errors
+    ///
+    /// - [`invalid_argument`](ConnectError::invalid_argument) if the wire
+    ///   bytes don't decode as `V`.
+    /// - [`internal`](ConnectError::internal) if a replacement doesn't decode,
+    ///   or if the payload was viewed as another type.
+    pub(crate) fn take_view<V>(mut self) -> Result<OwnedView<V>, ConnectError>
+    where
+        V: MessageView<'static> + Send + Sync + 'static,
+        V::Owned: Message + JsonDeserialize,
+    {
+        match self.take_cached_view() {
+            Some(view) => view,
+            None => self.decode_view(),
+        }
+    }
+
+    /// Takes the cached view, if there is one, as a `V`.
+    #[cfg(feature = "reflect")]
+    fn take_cached_view<V>(&mut self) -> Option<Result<OwnedView<V>, ConnectError>>
+    where
+        V: MessageView<'static> + Send + Sync + 'static,
+    {
+        let cached = self.decoded_view.take()?;
+        let cached_name = cached.type_name();
+        Some(
+            cached
+                .into_any()
+                .downcast::<OwnedView<V>>()
+                .map(|view| *view)
+                .map_err(|_| viewed_as(cached_name, std::any::type_name::<V>())),
+        )
+    }
+
+    #[cfg(not(feature = "reflect"))]
+    #[allow(clippy::unused_self)]
+    fn take_cached_view<V>(&mut self) -> Option<Result<OwnedView<V>, ConnectError>> {
+        None
+    }
+
+    /// The cached view converted to an owned `M`, if there is a cached view.
+    #[cfg(feature = "reflect")]
+    fn owned_from_view<M: 'static>(&self) -> Option<Result<M, ConnectError>> {
+        let cached = self.decoded_view.get()?;
+        Some(
+            cached
+                .to_owned_any()
+                .downcast::<M>()
+                .map(|m| *m)
+                .map_err(|_| viewed_as(cached.type_name(), std::any::type_name::<M>())),
+        )
+    }
+
+    #[cfg(not(feature = "reflect"))]
+    #[allow(clippy::unused_self)]
+    fn owned_from_view<M>(&self) -> Option<Result<M, ConnectError>> {
+        None
+    }
+
+    /// Decode the body as the view `V`, normalizing JSON to proto first.
+    /// A replacement is decoded with
+    /// [`decode_built_view`](Self::decode_built_view).
+    fn decode_view<V>(&self) -> Result<OwnedView<V>, ConnectError>
+    where
+        V: MessageView<'static> + Send,
+        V::Owned: Message + JsonDeserialize,
+    {
+        if self.replaced.is_some() {
+            return self.decode_built_view("replacement");
+        }
+        count_decode();
+        crate::handler::decode_request_view::<V>(self.encoded()?, self.format, &self.decode_options)
+    }
+
+    /// Decode a server-built body (a response or a replacement) as the view
+    /// `V`, failing with `Internal`. Only buffa's default recursion limit
+    /// applies; the payload's decode options are ignored.
+    fn decode_built_view<V>(&self, what: &str) -> Result<OwnedView<V>, ConnectError>
+    where
+        V: MessageView<'static> + Send,
+        V::Owned: Message + JsonDeserialize,
+    {
+        count_decode();
+        let failed = |e: &dyn fmt::Display| {
+            ConnectError::internal(format!(
+                "failed to decode {what} as {}: {e}",
+                std::any::type_name::<V::Owned>()
+            ))
+        };
+        let body = match (&self.replaced, self.format) {
+            (Some(_), CodecFormat::Proto) => self.encoded()?,
+            (Some(replaced), CodecFormat::Json) => replaced.message.encode(CodecFormat::Proto)?,
+            (None, format) => {
+                crate::handler::request_proto_bytes::<V::Owned>(self.bytes.clone(), format)
+                    .map_err(|e| failed(&e))?
+            }
+        };
+        let options = buffa::DecodeOptions::new()
+            .with_unknown_field_limit(usize::MAX)
+            .with_element_memory_limit(usize::MAX);
+        OwnedView::decode_with_options(body, &options).map_err(|e| failed(&e))
     }
 
     /// The wire bytes the dispatch path should actually send.
@@ -531,12 +782,14 @@ impl fmt::Debug for Payload {
         // `wire_len` (not `len`): it is the received-bytes length, which
         // is 0 for a `from_message` payload and stale after `set_message`
         // — `replaced: true` alongside it says the body lives elsewhere.
-        f.debug_struct("Payload")
+        let mut debug = f.debug_struct("Payload");
+        debug
             .field("wire_len", &self.bytes.len())
             .field("format", &self.format)
-            .field("decoded", &self.decoded.get().is_some())
-            .field("replaced", &self.replaced.is_some())
-            .finish()
+            .field("decoded", &self.decoded.get().is_some());
+        #[cfg(feature = "reflect")]
+        debug.field("view_cached", &self.decoded_view.get().is_some());
+        debug.field("replaced", &self.replaced.is_some()).finish()
     }
 }
 
@@ -552,6 +805,115 @@ mod tests {
             ..Default::default()
         };
         Payload::new(encode_proto(&msg).unwrap(), CodecFormat::Proto)
+    }
+
+    /// A view of `value`, to put in a payload's view cache.
+    #[cfg(feature = "reflect")]
+    fn string_view(value: &str) -> Box<dyn ErasedView> {
+        let bytes = encode_proto(&StringValue {
+            value: value.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        Box::new(OwnedView::<StringValueView<'static>>::decode(bytes).unwrap())
+    }
+
+    #[cfg(feature = "reflect")]
+    #[test]
+    fn take_view_returns_the_cached_view() {
+        let p = proto_payload("from the wire");
+        // A view of different bytes, so a new decode would differ.
+        let _ = p.decoded_view.set(string_view("cached"));
+        let view = p.take_view::<StringValueView<'static>>().unwrap();
+        assert_eq!(view.reborrow().value, "cached");
+    }
+
+    #[test]
+    fn over_budget_request_says_which_limit_to_raise() {
+        use buffa_types::google::protobuf::{ListValue, Value};
+
+        let list = ListValue {
+            values: vec![Value::default(); 64],
+            ..Default::default()
+        };
+        let options = buffa::DecodeOptions::new().with_element_memory_limit(1);
+        let p = Payload::new(list.encode_to_vec().into(), CodecFormat::Proto)
+            .with_decode_options(options);
+        let err = p.take_request_message::<ListValue>().unwrap_err();
+        assert_eq!(err.code, crate::ErrorCode::InvalidArgument, "{err:?}");
+        let msg = err.message.as_deref().unwrap_or_default();
+        assert!(msg.contains("Limits::with_element_memory_limit"), "{err:?}");
+    }
+
+    #[test]
+    fn take_view_of_a_replacement_skips_the_wire_limits() {
+        let replacement: StringValue = buffa::DecodeOptions::new()
+            .with_unknown_field_limit(usize::MAX)
+            .decode_from_slice(&crate::request::tests::unknown_field_overflow_body())
+            .unwrap();
+        let mut p = Payload::new(Bytes::new(), CodecFormat::Proto)
+            .with_decode_options(buffa::DecodeOptions::new().with_unknown_field_limit(0));
+        p.set_message(replacement);
+        let view = p.take_view::<StringValueView<'static>>().unwrap();
+        assert_eq!(view.reborrow().value, "known");
+    }
+
+    #[test]
+    fn take_view_decodes_without_a_cache() {
+        let view = proto_payload("hello")
+            .take_view::<StringValueView<'static>>()
+            .unwrap();
+        assert_eq!(view.reborrow().value, "hello");
+    }
+
+    #[cfg(feature = "reflect")]
+    #[test]
+    fn set_message_drops_the_cached_view() {
+        let mut p = proto_payload("old");
+        let _ = p.decoded_view.set(string_view("old"));
+        p.set_message(StringValue {
+            value: "new".into(),
+            ..Default::default()
+        });
+        let view = p.take_view::<StringValueView<'static>>().unwrap();
+        assert_eq!(view.reborrow().value, "new");
+    }
+
+    #[cfg(feature = "reflect")]
+    #[test]
+    fn message_converts_the_cached_view() {
+        let p = proto_payload("from the wire");
+        let _ = p.decoded_view.set(string_view("cached"));
+        crate::__decode_count::reset();
+        assert_eq!(p.message::<StringValue>().unwrap().value, "cached");
+        assert_eq!(crate::__decode_count::get(), 0);
+        let p = proto_payload("from the wire");
+        let _ = p.decoded_view.set(string_view("cached"));
+        assert_eq!(p.take_message::<StringValue>().unwrap().value, "cached");
+        assert_eq!(crate::__decode_count::get(), 0);
+    }
+
+    #[cfg(feature = "reflect")]
+    #[test]
+    fn cached_view_of_another_type_is_internal() {
+        use buffa_types::google::protobuf::__buffa::view::Int32ValueView;
+        use buffa_types::google::protobuf::Int32Value;
+
+        let viewed = || {
+            let p = proto_payload("hello");
+            let _ = p.decoded_view.set(string_view("hello"));
+            p
+        };
+        let err = viewed().message::<Int32Value>().unwrap_err();
+        assert_eq!(err.code, crate::ErrorCode::Internal, "{err:?}");
+        let msg = err.message.as_deref().unwrap_or_default();
+        assert!(msg.contains("previously viewed as a"), "{err:?}");
+        assert!(msg.contains("StringValueView"), "{err:?}");
+        assert!(msg.contains("Int32Value"), "{err:?}");
+        let err = viewed().take_message::<Int32Value>().unwrap_err();
+        assert_eq!(err.code, crate::ErrorCode::Internal, "{err:?}");
+        let err = viewed().take_view::<Int32ValueView<'static>>().unwrap_err();
+        assert_eq!(err.code, crate::ErrorCode::Internal, "{err:?}");
     }
 
     #[test]

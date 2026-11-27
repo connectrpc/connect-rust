@@ -25,7 +25,7 @@
 //! Streaming interceptors are **`Stream`-shaped, not connection-shaped.**
 //! `connect-go` exposes a `StreamingHandlerConn` with `Receive()`/`Send()`
 //! because Go handlers *push* — they call `stream.Send(res)`. Rust handlers
-//! *produce* — they return a [`Stream`](futures::Stream) the framework
+//! *produce* — they return a [`Stream`] the framework
 //! polls. There is no per-item `send()` call site to hook, so a conn
 //! wrapper would need a channel intermediary plus a pump task. Wrapping
 //! the inbound and outbound streams with adapters is the same expressive
@@ -50,11 +50,11 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::Stream;
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 
 use crate::codec::CodecFormat;
-use crate::dispatcher::RequestStream;
 use crate::error::ConnectError;
 use crate::handler::BoxStream;
 use crate::payload::Payload;
@@ -236,7 +236,7 @@ pub trait Interceptor: Send + Sync + 'static {
     /// Wrap a streaming RPC. The default is a passthrough.
     ///
     /// Called once at stream establishment, before any messages flow.
-    /// Wrap `inbound` with a [`Stream`](futures::Stream) adapter to
+    /// Wrap `inbound` with a [`Stream`] adapter to
     /// observe, mutate, or filter incoming messages; wrap the body of the
     /// returned [`StreamResponse`] the same way. Returning without calling
     /// `next.run()` short-circuits the chain — neither inner interceptors
@@ -751,7 +751,7 @@ impl StreamRequest {
 /// Carries response metadata (headers, trailers, compression hint) and
 /// the outbound [`PayloadStream`]. All fields are public so an interceptor
 /// can read or rewrite the response on the way out — wrap `body` with a
-/// [`Stream`](futures::Stream) adapter to observe or mutate outbound
+/// [`Stream`] adapter to observe or mutate outbound
 /// messages, or [`with_header`](Response::with_header) /
 /// [`with_trailer`](Response::with_trailer) to set metadata.
 ///
@@ -978,19 +978,12 @@ where
 // Streaming dispatch glue
 // ============================================================================
 
-/// Convert a [`PayloadStream`] back to the dispatcher's `RequestStream`
-/// (raw `Bytes`) by re-encoding each [`Payload`].
-fn payload_stream_to_request_stream(stream: PayloadStream) -> RequestStream {
-    Box::pin(stream.map(|item| item.and_then(|payload| payload.encoded())))
-}
-
-/// Wrap a dispatcher inbound `RequestStream` (raw `Bytes`) as a
-/// [`PayloadStream`] for the interceptor chain.
+/// Wrap a stream of raw request messages as a [`PayloadStream`].
 ///
 /// `decode_options` comes from the request context, so an interceptor that
 /// decodes a message itself is held to the same budget as the handler.
 fn request_stream_to_payload_stream(
-    stream: RequestStream,
+    stream: impl Stream<Item = Result<Bytes, ConnectError>> + Send + 'static,
     format: CodecFormat,
     decode_options: buffa::DecodeOptions,
 ) -> PayloadStream {
@@ -1002,7 +995,7 @@ fn request_stream_to_payload_stream(
 /// Run a server-streaming call through the interceptor chain, or skip
 /// straight to the dispatcher when there are no interceptors.
 ///
-/// Server-streaming has a single request `Bytes`, presented to the
+/// Server-streaming has a single request, presented to the
 /// interceptor as a 1-item inbound stream. The terminal pulls the single
 /// item back out and hands it to [`Dispatcher::call_server_streaming`].
 pub(crate) async fn call_server_streaming_intercepted<D: crate::Dispatcher>(
@@ -1013,9 +1006,10 @@ pub(crate) async fn call_server_streaming_intercepted<D: crate::Dispatcher>(
     body: Bytes,
     format: CodecFormat,
 ) -> Result<Response<EncodedStream>, ConnectError> {
+    let payload = Payload::new(body, format).with_decode_options(ctx.decode_options().clone());
     if interceptors.is_empty() {
         return dispatcher
-            .call_server_streaming(path, ctx, body, format)
+            .call_server_streaming(path, ctx, payload, format)
             .await;
     }
     let terminal = ServerStreamingTerminal {
@@ -1023,11 +1017,8 @@ pub(crate) async fn call_server_streaming_intercepted<D: crate::Dispatcher>(
         path,
         format,
     };
-    let decode_options = ctx.decode_options().clone();
     let req = StreamRequest::new(ctx);
-    let inbound: PayloadStream = Box::pin(futures::stream::once(async move {
-        Ok(Payload::new(body, format).with_decode_options(decode_options))
-    }));
+    let inbound: PayloadStream = Box::pin(futures::stream::once(async move { Ok(payload) }));
     let resp = NextStream::new(interceptors, &terminal)
         .run(req, inbound)
         .await?;
@@ -1044,12 +1035,13 @@ pub(crate) async fn call_client_streaming_intercepted<D: crate::Dispatcher>(
     interceptors: &[Arc<dyn Interceptor>],
     path: &str,
     ctx: RequestContext,
-    requests: RequestStream,
+    requests: impl Stream<Item = Result<Bytes, ConnectError>> + Send + 'static,
     format: CodecFormat,
 ) -> Result<EncodedResponse, ConnectError> {
+    let inbound = request_stream_to_payload_stream(requests, format, ctx.decode_options().clone());
     if interceptors.is_empty() {
         return dispatcher
-            .call_client_streaming(path, ctx, requests, format)
+            .call_client_streaming(path, ctx, inbound, format)
             .await;
     }
     let terminal = ClientStreamingTerminal {
@@ -1057,9 +1049,7 @@ pub(crate) async fn call_client_streaming_intercepted<D: crate::Dispatcher>(
         path,
         format,
     };
-    let decode_options = ctx.decode_options().clone();
     let req = StreamRequest::new(ctx);
-    let inbound = request_stream_to_payload_stream(requests, format, decode_options);
     let resp = NextStream::new(interceptors, &terminal)
         .run(req, inbound)
         .await?;
@@ -1096,12 +1086,13 @@ pub(crate) async fn call_bidi_streaming_intercepted<D: crate::Dispatcher>(
     interceptors: &[Arc<dyn Interceptor>],
     path: &str,
     ctx: RequestContext,
-    requests: RequestStream,
+    requests: impl Stream<Item = Result<Bytes, ConnectError>> + Send + 'static,
     format: CodecFormat,
 ) -> Result<Response<EncodedStream>, ConnectError> {
+    let inbound = request_stream_to_payload_stream(requests, format, ctx.decode_options().clone());
     if interceptors.is_empty() {
         return dispatcher
-            .call_bidi_streaming(path, ctx, requests, format)
+            .call_bidi_streaming(path, ctx, inbound, format)
             .await;
     }
     let terminal = BidiStreamingTerminal {
@@ -1109,9 +1100,7 @@ pub(crate) async fn call_bidi_streaming_intercepted<D: crate::Dispatcher>(
         path,
         format,
     };
-    let decode_options = ctx.decode_options().clone();
     let req = StreamRequest::new(ctx);
-    let inbound = request_stream_to_payload_stream(requests, format, decode_options);
     let resp = NextStream::new(interceptors, &terminal)
         .run(req, inbound)
         .await?;
@@ -1136,8 +1125,8 @@ impl<D: crate::Dispatcher> StreamTerminal for ServerStreamingTerminal<'_, D> {
         // The dispatch path provided a 1-item inbound stream. An
         // interceptor that filtered it away is a programming error;
         // fail rather than dispatch with no body.
-        let body = match inbound.next().await {
-            Some(Ok(payload)) => payload.encoded()?,
+        let payload = match inbound.next().await {
+            Some(Ok(payload)) => payload,
             Some(Err(e)) => return Err(e),
             None => {
                 return Err(ConnectError::internal(
@@ -1147,7 +1136,7 @@ impl<D: crate::Dispatcher> StreamTerminal for ServerStreamingTerminal<'_, D> {
         };
         let resp = self
             .dispatcher
-            .call_server_streaming(self.path, req.ctx, body, self.format)
+            .call_server_streaming(self.path, req.ctx, payload, self.format)
             .await?;
         Ok(StreamResponse::from_encoded(resp, self.format))
     }
@@ -1168,10 +1157,9 @@ impl<D: crate::Dispatcher> StreamTerminal for ClientStreamingTerminal<'_, D> {
         req: StreamRequest,
         inbound: PayloadStream,
     ) -> Result<StreamResponse, ConnectError> {
-        let requests = payload_stream_to_request_stream(inbound);
         let resp = self
             .dispatcher
-            .call_client_streaming(self.path, req.ctx, requests, self.format)
+            .call_client_streaming(self.path, req.ctx, inbound, self.format)
             .await?;
         let format = self.format;
         // Wrap the single response in a 1-item outbound stream so the
@@ -1200,10 +1188,9 @@ impl<D: crate::Dispatcher> StreamTerminal for BidiStreamingTerminal<'_, D> {
         req: StreamRequest,
         inbound: PayloadStream,
     ) -> Result<StreamResponse, ConnectError> {
-        let requests = payload_stream_to_request_stream(inbound);
         let resp = self
             .dispatcher
-            .call_bidi_streaming(self.path, req.ctx, requests, self.format)
+            .call_bidi_streaming(self.path, req.ctx, inbound, self.format)
             .await?;
         Ok(StreamResponse::from_encoded(resp, self.format))
     }
@@ -1312,6 +1299,9 @@ mod tests {
     use crate::codec::encode_proto;
     use buffa_types::google::protobuf::StringValue;
     use std::sync::Mutex;
+
+    /// A stream of raw request message bytes.
+    type ByteStream = BoxStream<Result<Bytes, ConnectError>>;
 
     /// A terminal that records whether it ran and returns a fixed body.
     struct RecordingTerminal {
@@ -1478,7 +1468,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: RequestContext,
-                _: Bytes,
+                _: Payload,
                 _: CodecFormat,
             ) -> crate::dispatcher::StreamingResult {
                 unreachable!()
@@ -1553,7 +1543,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: RequestContext,
-                _: Bytes,
+                _: Payload,
                 _: CodecFormat,
             ) -> crate::dispatcher::StreamingResult {
                 unreachable!()
@@ -1849,7 +1839,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: RequestContext,
-                _: Bytes,
+                _: Payload,
                 _: CodecFormat,
             ) -> crate::dispatcher::StreamingResult {
                 unimplemented!()
@@ -1930,7 +1920,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: RequestContext,
-                _: Bytes,
+                _: Payload,
                 _: CodecFormat,
             ) -> crate::dispatcher::StreamingResult {
                 unreachable!()
@@ -2321,10 +2311,11 @@ mod tests {
             &self,
             _: &str,
             _: RequestContext,
-            request: Bytes,
+            request: Payload,
             _: CodecFormat,
         ) -> crate::dispatcher::StreamingResult {
             Box::pin(async move {
+                let request = request.encoded()?;
                 let body: crate::EncodedStream =
                     Box::pin(futures::stream::once(async move { Ok(request.into()) }));
                 Ok(Response {
@@ -2346,7 +2337,7 @@ mod tests {
                 let mut total = 0usize;
                 let mut requests = requests;
                 while let Some(item) = requests.next().await {
-                    total += item?.len();
+                    total += item?.encoded()?.len();
                 }
                 Ok(EncodedResponse::new(Bytes::from(total.to_string()).into()))
             })
@@ -2359,7 +2350,9 @@ mod tests {
             _: CodecFormat,
         ) -> crate::dispatcher::StreamingResult {
             Box::pin(async move {
-                let body: crate::EncodedStream = Box::pin(requests.map(|r| r.map(Into::into)));
+                let body: crate::EncodedStream = Box::pin(
+                    requests.map(|r| r.and_then(|payload| payload.encoded()).map(Into::into)),
+                );
                 Ok(Response {
                     body,
                     headers: http::HeaderMap::new(),
@@ -2416,7 +2409,7 @@ mod tests {
         assert!(std::ptr::eq(out[0].as_ptr(), body.as_ptr()));
 
         // Client-streaming.
-        let inbound: RequestStream = Box::pin(futures::stream::iter(vec![
+        let inbound: ByteStream = Box::pin(futures::stream::iter(vec![
             Ok(Bytes::from_static(b"ab")),
             Ok(Bytes::from_static(b"cd")),
         ]));
@@ -2434,7 +2427,7 @@ mod tests {
 
         // Bidi-streaming.
         let body = Bytes::from_static(b"z");
-        let inbound: RequestStream = Box::pin(futures::stream::once({
+        let inbound: ByteStream = Box::pin(futures::stream::once({
             let body = body.clone();
             async move { Ok(body) }
         }));
@@ -2494,7 +2487,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: RequestContext,
-                _: Bytes,
+                _: Payload,
                 _: CodecFormat,
             ) -> crate::dispatcher::StreamingResult {
                 unreachable!("dispatcher must not run when an interceptor short-circuits")
@@ -2594,7 +2587,7 @@ mod tests {
 
         // Client-streaming: 2-item inbound stream → terminal hands stream
         // to dispatcher → dispatcher's single response collapses to body.
-        let inbound: RequestStream = Box::pin(futures::stream::iter(vec![
+        let inbound: ByteStream = Box::pin(futures::stream::iter(vec![
             Ok(Bytes::from_static(b"abc")),
             Ok(Bytes::from_static(b"de")),
         ]));
@@ -2611,7 +2604,7 @@ mod tests {
         assert_eq!(&*resp.body.into_contiguous(), b"5");
 
         // Bidi: 2-item inbound → echo dispatcher returns it as outbound.
-        let inbound: RequestStream = Box::pin(futures::stream::iter(vec![
+        let inbound: ByteStream = Box::pin(futures::stream::iter(vec![
             Ok(Bytes::from_static(b"1")),
             Ok(Bytes::from_static(b"2")),
         ]));
@@ -2731,7 +2724,7 @@ mod tests {
     async fn client_streaming_interceptor_sees_the_configured_element_budget() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let chain: Vec<Arc<dyn Interceptor>> = vec![Arc::new(DecodeInbound(Arc::clone(&seen)))];
-        let inbound: RequestStream =
+        let inbound: ByteStream =
             Box::pin(futures::stream::once(async { Ok(element_heavy_body()) }));
         call_client_streaming_intercepted(
             &StreamEcho,
@@ -2767,7 +2760,7 @@ mod tests {
     async fn bidi_streaming_interceptor_sees_the_configured_element_budget() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let chain: Vec<Arc<dyn Interceptor>> = vec![Arc::new(DecodeInbound(Arc::clone(&seen)))];
-        let inbound: RequestStream =
+        let inbound: ByteStream =
             Box::pin(futures::stream::once(async { Ok(element_heavy_body()) }));
         let resp = call_bidi_streaming_intercepted(
             &StreamEcho,
@@ -2791,7 +2784,7 @@ mod tests {
     async fn interceptor_view_decode_sees_the_configured_element_budget() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let chain: Vec<Arc<dyn Interceptor>> = vec![Arc::new(ViewInbound(Arc::clone(&seen)))];
-        let inbound: RequestStream =
+        let inbound: ByteStream =
             Box::pin(futures::stream::once(async { Ok(element_heavy_body()) }));
         call_client_streaming_intercepted(
             &StreamEcho,
@@ -2807,7 +2800,7 @@ mod tests {
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let chain: Vec<Arc<dyn Interceptor>> = vec![Arc::new(ViewInbound(Arc::clone(&seen)))];
-        let inbound: RequestStream =
+        let inbound: ByteStream =
             Box::pin(futures::stream::once(async { Ok(element_heavy_body()) }));
         call_client_streaming_intercepted(
             &StreamEcho,

@@ -144,7 +144,7 @@ and the three client suites.
 
 ## Checked-In Generated Code
 
-Seven directories contain checked-in `buf generate` output and **must be
+Eight directories contain checked-in `buf generate` output and **must be
 regenerated** whenever `connectrpc-codegen` output changes (or the buffa
 dependency is bumped):
 
@@ -152,6 +152,7 @@ dependency is bumped):
 - `examples/eliza/src/generated/`
 - `examples/multiservice/src/generated/`
 - `benches/rpc/src/generated/`
+- `tests/reflect/src/generated/`
 - `connectrpc-health/src/generated/`
 - `connectrpc-reflection/src/generated/`
 - `connectrpc-types/src/generated/`

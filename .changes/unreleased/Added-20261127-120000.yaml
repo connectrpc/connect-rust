@@ -1,0 +1,32 @@
+kind: Added
+body: |-
+    **Interceptors can read requests and responses without knowing their
+    types.** With the new `reflect` feature, `ctx.reflect_request(&payload)`
+    returns the request as a buffa `ReflectMessage`, for example to validate
+    every method in one interceptor:
+
+    ```rust
+    if let Some(message) = req.ctx.reflect_request(&req.payload) {
+        validate(message?)?;
+    }
+    ```
+
+    The handler reuses this decode, so the request is not decoded twice.
+    `reflect_response` reads the response, which decodes it again. Both are
+    also methods on `Spec`, for streaming interceptors that move the `Spec`
+    into a stream.
+
+    They return `None` unless the method's `Spec` records its message types.
+    `connectrpc-build` records them when vtable reflection is on:
+    `Config::new().reflect_mode(ReflectMode::VTable)`. With
+    `protoc-gen-connect-rust`, set the `reflect_all_message_types` plugin
+    option (`opt: [reflect_all_message_types]`); to also record extern-mapped
+    types under `connectrpc-build`, use
+    `Config::reflect_all_message_types(true)`. For a hand-registered route,
+    use `Spec::with_request_type` and `with_response_type`.
+
+    **Breaking** for code that matches on `Spec` constants. `Spec` now
+    carries message types, so `Spec` constants, including the generated
+    `*_SPEC` ones, can no longer be `match` patterns. Match on
+    `spec.procedure` or compare with `Spec::same_method` instead.
+time: 2026-11-27T12:00:00.000000000+00:00

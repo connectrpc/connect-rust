@@ -471,18 +471,14 @@ impl<T: ElizaService> ::connectrpc::Dispatcher for ElizaServiceServer<T> {
             "Say" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::connectrpc::eliza::v1::SayRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::connectrpc::eliza::v1::__buffa::view::SayRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::connectrpc::eliza::v1::__buffa::view::SayRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::connectrpc::eliza::v1::SayRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.say(ctx, req)
                         .await?
                         .encode::<
@@ -497,7 +493,7 @@ impl<T: ElizaService> ::connectrpc::Dispatcher for ElizaServiceServer<T> {
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path
@@ -509,18 +505,14 @@ impl<T: ElizaService> ::connectrpc::Dispatcher for ElizaServiceServer<T> {
             "Introduce" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::connectrpc::eliza::v1::IntroduceRequest,
-                    >(request, format)?;
-                    let req: crate::proto::connectrpc::eliza::v1::__buffa::view::IntroduceRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::connectrpc::eliza::v1::__buffa::view::IntroduceRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::connectrpc::eliza::v1::IntroduceRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     let resp = svc.introduce(ctx, req).await?;
                     ::std::result::Result::Ok(
                         resp
@@ -569,7 +561,7 @@ impl<T: ElizaService> ::connectrpc::Dispatcher for ElizaServiceServer<T> {
                 ::std::boxed::Box::pin(async move {
                     let req_stream = ::connectrpc::dispatcher::codegen::decode_message_request_stream::<
                         crate::proto::connectrpc::eliza::v1::ConverseRequest,
-                    >(requests, format, ctx.decode_options().clone());
+                    >(requests);
                     let resp = svc.converse(ctx, req_stream).await?;
                     ::std::result::Result::Ok(
                         resp
