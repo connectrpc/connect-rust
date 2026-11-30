@@ -380,13 +380,12 @@ async fn worked_exchange_under_proto_mixes_frame_types() {
 /// Send `messages` to `Chat` and expect the server to end the RPC with
 /// `code` and close with `close`.
 async fn expect_fault(token: &str, messages: Vec<Message>, code: &str, close: u16) {
-    expect_fault_at("Chat", token, &[], messages, code, close).await;
+    expect_fault_at("Chat", token, messages, code, close).await;
 }
 
 async fn expect_fault_at(
     method: &str,
     token: &str,
-    headers: &[(&'static str, &str)],
     messages: Vec<Message>,
     code: &str,
     close: u16,
@@ -394,7 +393,7 @@ async fn expect_fault_at(
     // Listed, so that only the rule under test refuses these keys.
     let config = WebSocketConfig::new().with_allowed_headers(["a", "cookie", "connect-anything"]);
     let (addr, _) = serve(config.with_keep_alive(None)).await;
-    let mut ws = raw_connect_with(addr, &format!("/{SVC}/{method}"), token, headers)
+    let mut ws = raw_connect_with(addr, &format!("/{SVC}/{method}"), token, &[])
         .await
         .unwrap();
     for message in messages {
@@ -498,7 +497,6 @@ async fn an_undecodable_request_is_a_protocol_error() {
         expect_fault_at(
             method,
             "connectrpc.1+json",
-            &[],
             vec![text("M[]"), text("B5"), text("C")],
             "invalid_argument",
             1002,
@@ -508,7 +506,6 @@ async fn an_undecodable_request_is_a_protocol_error() {
         expect_fault_at(
             method,
             "connectrpc.1+json",
-            &[],
             vec![text("M[]"), text("B"), text("C")],
             "invalid_argument",
             1002,
@@ -517,7 +514,6 @@ async fn an_undecodable_request_is_a_protocol_error() {
         expect_fault_at(
             method,
             "connectrpc.1+proto",
-            &[],
             vec![
                 text("M[]"),
                 Message::Binary(Bytes::from_static(b"B\xff")),
@@ -536,7 +532,6 @@ async fn a_handler_cannot_swallow_an_undecodable_request() {
         expect_fault_at(
             method,
             "connectrpc.1+json",
-            &[],
             vec![
                 text("M[]"),
                 text("B\"a\""),
