@@ -77,6 +77,14 @@ pub struct ServerCompatRequestView<'a> {
     pub server_creds: ::buffa::MessageFieldView<
         super::super::__buffa::view::TLSCredsView<'a>,
     >,
+    /// The lower-case header names on the server's allow list for a client's
+    /// Leading-Metadata message. The server must configure its allow list
+    /// with exactly these names.
+    ///
+    /// This will always be empty unless protocol is PROTOCOL_CONNECT_WEBSOCKET.
+    ///
+    /// Field 8: `websocket_allowed_headers`
+    pub websocket_allowed_headers: ::buffa::RepeatedView<'a, &'a str>,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for ServerCompatRequestView<'a> {
@@ -169,6 +177,17 @@ impl<'a> ::buffa::MessageView<'a> for ServerCompatRequestView<'a> {
                     }
                 }
             }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                view.websocket_allowed_headers.push(__elem);
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -211,6 +230,11 @@ impl<'a> ::buffa::MessageView<'a> for ServerCompatRequestView<'a> {
                 }
                 None => ::buffa::MessageField::none(),
             },
+            websocket_allowed_headers: self
+                .websocket_allowed_headers
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -256,6 +280,9 @@ impl<'a> ::buffa::ViewEncode<'a> for ServerCompatRequestView<'a> {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        for v in &self.websocket_allowed_headers {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -295,6 +322,9 @@ impl<'a> ::buffa::ViewEncode<'a> for ServerCompatRequestView<'a> {
                 buf,
             );
             self.server_creds.write_to(__cache, buf);
+        }
+        for v in &self.websocket_allowed_headers {
+            ::buffa::types::put_string_field(8u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -344,6 +374,13 @@ impl<'__a> ::serde::Serialize for ServerCompatRequestView<'__a> {
             if let ::core::option::Option::Some(__v) = self.server_creds.as_option() {
                 __map.serialize_entry("serverCreds", __v)?;
             }
+        }
+        if !self.websocket_allowed_headers.is_empty() {
+            __map
+                .serialize_entry(
+                    "websocketAllowedHeaders",
+                    &*self.websocket_allowed_headers,
+                )?;
         }
         __map.end()
     }
@@ -517,6 +554,17 @@ impl ServerCompatRequestOwnedView {
         &self,
     ) -> &::buffa::MessageFieldView<super::super::__buffa::view::TLSCredsView<'_>> {
         &self.0.reborrow().server_creds
+    }
+    /// The lower-case header names on the server's allow list for a client's
+    /// Leading-Metadata message. The server must configure its allow list
+    /// with exactly these names.
+    ///
+    /// This will always be empty unless protocol is PROTOCOL_CONNECT_WEBSOCKET.
+    ///
+    /// Field 8: `websocket_allowed_headers`
+    #[must_use]
+    pub fn websocket_allowed_headers(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+        &self.0.reborrow().websocket_allowed_headers
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<ServerCompatRequestView<'static>>>

@@ -35,13 +35,14 @@
 //! metadata message. The server reads that message before the RPC is
 //! dispatched. The RPC's headers are the handshake's, less the connection
 //! headers (`Connection`, `Upgrade`, `Sec-WebSocket-*`, `Connect-*`), plus
-//! that message's; a key that repeats a handshake header fails the RPC. A
-//! client may not set reserved names (`Cookie`, `Host`, `Origin`, `Sec-*`,
-//! `Proxy-*`, the protocol's own headers, and the
-//! [infrastructure list](WebSocketConfig::with_infrastructure_headers)); one
-//! that does has its RPC failed. HTTP middleware in front of the service runs
-//! once, on the handshake, and never sees that message, so authenticate RPCs
-//! in an [`Interceptor`] or in the handler, not in middleware.
+//! that message's. The server accepts a name in that message only if it is
+//! on the [allow list](WebSocketConfig::with_allowed_headers), which is
+//! empty by default; any other name fails the RPC. A listed name in that
+//! message replaces the handshake header of the same name. A client may
+//! never set reserved names (`Cookie`, `Host`, `Origin`, `Sec-*`, `Proxy-*`,
+//! and the protocol's own headers). HTTP middleware in front of the service
+//! runs once, on the handshake, and never sees that message, so authenticate
+//! RPCs in an [`Interceptor`] or in the handler, not in middleware.
 //!
 //! With the built-in `Server`, graceful shutdown ends every
 //! open WebSocket RPC with `unavailable` and waits for the sessions to close.
@@ -160,23 +161,19 @@ pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 pub const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The default for [`WebSocketConfig::with_opening_timeout`]: 30 seconds.
 pub const DEFAULT_OPENING_TIMEOUT: Duration = Duration::from_secs(30);
-/// The default for [`WebSocketConfig::with_infrastructure_headers`]:
-/// `Forwarded`, `X-Forwarded-*` and `X-Real-IP`.
-pub const DEFAULT_INFRASTRUCTURE_HEADERS: &[&str] = wire::DEFAULT_INFRASTRUCTURE_HEADERS;
 
 type OriginCheck = Arc<dyn Fn(&http::HeaderMap) -> bool + Send + Sync>;
 
 /// Server-side settings for Connect over WebSocket.
 ///
-/// The defaults are the safe ones: same-host origins only, the standard
-/// infrastructure deny list, an hour's maximum RPC duration, and a Ping every
-/// 30 seconds.
+/// The defaults are the safe ones: same-host origins only, an empty header
+/// allow list, an hour's maximum RPC duration, and a Ping every 30 seconds.
 #[derive(Clone)]
 pub struct WebSocketConfig {
     pub(crate) path_prefix: Option<String>,
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) origin_check: Option<OriginCheck>,
-    pub(crate) infrastructure_headers: Arc<[String]>,
+    pub(crate) allowed_headers: Vec<http::HeaderName>,
     pub(crate) max_timeout: Option<Duration>,
     pub(crate) opening_timeout: Option<Duration>,
     pub(crate) keep_alive_interval: Option<Duration>,
@@ -189,7 +186,7 @@ impl std::fmt::Debug for WebSocketConfig {
             .field("path_prefix", &self.path_prefix)
             .field("allowed_origins", &self.allowed_origins)
             .field("origin_check", &self.origin_check.as_ref().map(|_| ".."))
-            .field("infrastructure_headers", &self.infrastructure_headers)
+            .field("allowed_headers", &self.allowed_headers)
             .field("max_timeout", &self.max_timeout)
             .field("opening_timeout", &self.opening_timeout)
             .field("keep_alive_interval", &self.keep_alive_interval)
@@ -212,10 +209,7 @@ impl WebSocketConfig {
             path_prefix: None,
             allowed_origins: Vec::new(),
             origin_check: None,
-            infrastructure_headers: wire::DEFAULT_INFRASTRUCTURE_HEADERS
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect(),
+            allowed_headers: Vec::new(),
             max_timeout: Some(DEFAULT_MAX_TIMEOUT),
             opening_timeout: Some(DEFAULT_OPENING_TIMEOUT),
             keep_alive_interval: Some(DEFAULT_KEEP_ALIVE_INTERVAL),
@@ -285,29 +279,38 @@ impl WebSocketConfig {
         self
     }
 
-    /// Replace the names a client may not set in its metadata message
-    /// because this deployment's own infrastructure sets them. A trailing
-    /// `*` matches any suffix; matching ignores ASCII case.
+    /// Accept these header names in a client's opening metadata message.
+    /// The list does not affect the headers of the handshake request.
     ///
-    /// The default is [`DEFAULT_INFRASTRUCTURE_HEADERS`]. The names given
-    /// replace it, so include the defaults when adding a name; leaving them
-    /// out lets a browser forge them:
+    /// The list is empty by default, and a name in the message that is not
+    /// on it fails the RPC with `internal` and close code 1002. For a name
+    /// on it, the message's values replace every value of the handshake
+    /// header of the same name. Replaces any previous list.
+    ///
+    /// Each entry is one exact name, compared ignoring ASCII case; there are
+    /// no patterns. An entry that is not a valid header name is dropped.
+    /// Listing a name the Fetch standard forbids or the protocol controls
+    /// has no effect; those are always reserved.
+    ///
+    /// Any client can set a name on the list, so do not list a header that
+    /// your infrastructure sets to convey identity, such as the user header
+    /// of an authenticating proxy.
     ///
     /// ```
-    /// # use connectrpc::websocket::{DEFAULT_INFRASTRUCTURE_HEADERS, WebSocketConfig};
-    /// let names = DEFAULT_INFRASTRUCTURE_HEADERS.iter().copied();
-    /// let config = WebSocketConfig::new().with_infrastructure_headers(names.chain(["x-tenant-id"]));
+    /// # use connectrpc::websocket::WebSocketConfig;
+    /// let config = WebSocketConfig::new().with_allowed_headers(["authorization", "x-tenant-id"]);
     /// ```
-    ///
-    /// This list does not affect the names the Fetch standard forbids or the
-    /// ones the protocol controls; those are always reserved.
     #[must_use]
-    pub fn with_infrastructure_headers<I, S>(mut self, names: I) -> Self
+    pub fn with_allowed_headers<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
-        S: Into<String>,
+        S: TryInto<http::HeaderName>,
     {
-        self.infrastructure_headers = names.into_iter().map(Into::into).collect();
+        // `HeaderName` is lower-case, as a key in the message must be.
+        self.allowed_headers = names
+            .into_iter()
+            .filter_map(|name| name.try_into().ok())
+            .collect();
         self
     }
 
@@ -446,6 +449,17 @@ mod tests {
         assert!(config.origin_allowed(&headers(Some("https://app.test"), "api.test")));
         assert!(config.origin_allowed(&headers(Some("http://api.test"), "api.test")));
         assert!(!config.origin_allowed(&headers(Some("http://app.test"), "api.test")));
+    }
+
+    #[test]
+    fn allowed_headers_are_exact_names() {
+        assert!(WebSocketConfig::new().allowed_headers.is_empty());
+        let config = WebSocketConfig::new().with_allowed_headers([http::header::COOKIE]);
+        let config =
+            config.with_allowed_headers(["Authorization", "x-*", "", " x-a", "x a", "x-é"]);
+        assert_eq!(config.allowed_headers, ["authorization", "x-*"]);
+        let config = config.with_allowed_headers(Vec::<String>::new());
+        assert!(config.allowed_headers.is_empty());
     }
 
     #[test]

@@ -391,7 +391,9 @@ async fn expect_fault_at(
     code: &str,
     close: u16,
 ) {
-    let (addr, _) = serve(WebSocketConfig::new().with_keep_alive(None)).await;
+    // Listed, so that only the rule under test refuses these keys.
+    let config = WebSocketConfig::new().with_allowed_headers(["a", "cookie", "connect-anything"]);
+    let (addr, _) = serve(config.with_keep_alive(None)).await;
     let mut ws = raw_connect_with(addr, &format!("/{SVC}/{method}"), token, headers)
         .await
         .unwrap();
@@ -424,7 +426,7 @@ async fn protocol_errors_end_the_stream() {
         (json, vec![text("M[]"), text("Cx")]),
         (json, vec![text(r#"M{"a":["1"]}"#)]),
         (json, vec![text(r#"M[["cookie","a=b"]]"#)]),
-        (json, vec![text(r#"M[["x-forwarded-for","1.2.3.4"]]"#)]),
+        (json, vec![text(r#"M[["x-unlisted","1"]]"#)]),
         (json, vec![text(r#"M[["connect-anything","1"]]"#)]),
         (json, vec![text(r#"M[["a","1"],["a","2"]]"#)]),
         (json, vec![text(r#"M[["A","1"]]"#)]),
@@ -434,26 +436,13 @@ async fn protocol_errors_end_the_stream() {
         expect_fault(token, messages.clone(), "internal", 1002).await;
     }
     // A reason longer than a Close frame carries is cut, not dropped.
-    let long_key = format!(r#"M[["x-forwarded-{}","a"]]"#, "e".repeat(200));
+    let long_key = format!(r#"M[["x-long-{}","a"]]"#, "e".repeat(200));
     expect_fault(json, vec![text(&long_key)], "internal", 1002).await;
 }
 
 #[tokio::test]
-async fn metadata_may_not_repeat_a_handshake_header() {
-    expect_fault_at(
-        "Echo",
-        "connectrpc.1+json",
-        &[("acme-tenant", "hs")],
-        vec![text(r#"M[["acme-tenant","m"]]"#)],
-        "internal",
-        1002,
-    )
-    .await;
-}
-
-#[tokio::test]
 async fn effective_headers_join_handshake_and_metadata() {
-    let (addr, _) = serve(WebSocketConfig::new()).await;
+    let (addr, _) = serve(WebSocketConfig::new().with_allowed_headers(["x-other"])).await;
     let mut ws = raw_connect_with(
         addr,
         "/test.v1.EchoService/Echo",

@@ -28,8 +28,8 @@ use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use super::wire::{
-    self, DEFAULT_INFRASTRUCTURE_HEADERS, Fault, Marker, Outbound, Side, WireError, close_code,
-    decode_metadata, encode_metadata, is_protocol_header, is_reserved_request_key,
+    self, Fault, Marker, Outbound, Side, WireError, close_code, decode_metadata, encode_metadata,
+    is_protocol_header, is_reserved_request_key,
 };
 use crate::client::{BoxFuture, ClientBody, ClientTransport};
 use crate::codec::CodecFormat;
@@ -77,11 +77,16 @@ const RESPONSE_QUEUE: usize = 2;
 /// undone, and its encoding headers are not sent. Connect GET and the gRPC
 /// protocols are not supported.
 ///
-/// Request headers go to the server in the opening metadata message. Names a
-/// server rejects there by default (`Cookie`, `Host`, `Sec-*`, `Forwarded`,
-/// `X-Forwarded-*`, ...) and values that are not text fail the call with
-/// `invalid_argument` before dialing. A name a server adds to its own deny
-/// list fails the RPC when the server reads it.
+/// Request headers go to the server in the opening metadata message; the
+/// transport adds none of its own. A server accepts only the names on its
+/// allow list (this crate's server:
+/// [`WebSocketConfig::with_allowed_headers`](super::WebSocketConfig::with_allowed_headers))
+/// and fails the RPC with `internal` for any other. Reserved names
+/// (`Cookie`, `Origin`, `Sec-*`, `Proxy-*`, ...) and values that are not
+/// text fail the call with `invalid_argument` before dialing; names that
+/// describe the HTTP request or that the protocol controls (`Host`,
+/// `Content-Type`, `Connect-*`, ...) are left out. A `User-Agent` goes on
+/// the handshake instead.
 ///
 /// A caller that stops reading a stream for longer than the server's
 /// keep-alive timeout loses the RPC: an unread connection stops answering
@@ -245,16 +250,16 @@ struct Call {
     deadline: Option<tokio::time::Instant>,
 }
 
-/// Refuse headers the opening metadata message cannot carry: names servers
-/// reject there by default, and values that are not text.
+/// Refuse headers the opening metadata message cannot carry: reserved names,
+/// and values that are not text.
 fn check_request_headers(headers: &HeaderMap) -> Result<(), ConnectError> {
     for (name, value) in headers
         .iter()
         .filter(|(name, _)| !skip_request_header(name))
     {
-        if is_reserved_request_key(name.as_str(), DEFAULT_INFRASTRUCTURE_HEADERS) {
+        if is_reserved_request_key(name.as_str()) {
             return Err(ConnectError::invalid_argument(format!(
-                "header {:?} cannot be sent over WebSocket; servers reject it in request metadata by default",
+                "header {:?} cannot be sent over WebSocket; the name is reserved",
                 name.as_str()
             )));
         }
@@ -318,7 +323,7 @@ async fn start(
     check_request_headers(&parts.headers)?;
     let metadata = encode_metadata(&parts.headers, skip_request_header);
 
-    let connecting = connect(&options, uri, call.codec);
+    let connecting = connect(&options, uri, call.codec, &parts.headers);
     let ws = match options.handshake_timeout {
         Some(timeout) => tokio::time::timeout(timeout, connecting)
             .await
@@ -386,6 +391,7 @@ fn skip_request_header(name: &HeaderName) -> bool {
                 | "te"
                 | "host"
                 | "upgrade"
+                | "user-agent"
         )
 }
 
@@ -395,7 +401,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 type Socket = WebSocketStream<Box<dyn Io>>;
 
 /// Dial, optionally wrap in TLS, and perform the WebSocket handshake.
-async fn connect(options: &Options, uri: Uri, codec: CodecFormat) -> Result<Socket, ConnectError> {
+async fn connect(
+    options: &Options,
+    uri: Uri,
+    codec: CodecFormat,
+    headers: &HeaderMap,
+) -> Result<Socket, ConnectError> {
     let host = uri
         .host()
         .ok_or_else(|| ConnectError::invalid_argument("WebSocket URI has no host"))?;
@@ -425,6 +436,13 @@ async fn connect(options: &Options, uri: Uri, codec: CodecFormat) -> Result<Sock
         header::SEC_WEBSOCKET_PROTOCOL,
         HeaderValue::from_static(wire::subprotocol_token(codec)),
     );
+    // The caller's `user-agent` describes the client, not the RPC, so it
+    // goes on the handshake, where it needs no entry on a server's allow list.
+    for value in headers.get_all(header::USER_AGENT) {
+        request
+            .headers_mut()
+            .append(header::USER_AGENT, value.clone());
+    }
     let config = wire::frame_config(options.max_message_size);
     // tungstenite fails the handshake, before the socket opens, when the
     // server echoes no subprotocol or one that was not offered (§4.3).
@@ -1311,6 +1329,7 @@ mod tests {
             "connect-timeout-ms",
             "accept-encoding",
             "host",
+            "user-agent",
         ] {
             assert!(
                 skip_request_header(&HeaderName::from_static(name)),

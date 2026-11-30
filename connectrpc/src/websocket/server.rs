@@ -895,7 +895,8 @@ impl Handshake {
 
     /// The request the service dispatches, whose headers are the RPC's
     /// effective headers (§7.1, §7.3): the handshake's, less the ones that
-    /// describe the connection, plus the client's metadata.
+    /// describe the connection, with the client's metadata, which replaces
+    /// handshake headers of the same name. A key must be on the allow list.
     fn into_request(
         self,
         metadata: &[u8],
@@ -912,18 +913,20 @@ impl Handshake {
         } = self;
         let metadata = decode_metadata(metadata)?;
         for (name, _) in &metadata {
-            if is_reserved_request_key(name.as_str(), &config.infrastructure_headers) {
+            if is_reserved_request_key(name.as_str()) {
                 return Err(WireError::protocol(format!(
                     "metadata key {:?} is reserved and may not be set by a client",
                     name.as_str()
                 )));
             }
-            if headers.contains_key(name) {
-                return Err(WireError::protocol(format!(
-                    "metadata key {:?} is also a handshake header",
-                    name.as_str()
-                )));
-            }
+        }
+        let refused: Vec<&str> = metadata
+            .iter()
+            .filter(|(name, _)| !config.allowed_headers.contains(name))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !refused.is_empty() {
+            return Err(WireError::protocol(refused_keys_message(&refused)));
         }
         let connection_headers: Vec<HeaderName> = headers
             .keys()
@@ -931,6 +934,9 @@ impl Handshake {
             .cloned()
             .collect();
         for name in connection_headers {
+            headers.remove(name);
+        }
+        for (name, _) in &metadata {
             headers.remove(name);
         }
         wire::append_metadata(&mut headers, metadata);
@@ -1002,6 +1008,31 @@ impl KeepAlive {
             }
             None => std::future::pending().await,
         }
+    }
+}
+
+/// The most keys [`refused_keys_message`] names.
+const MAX_REFUSED_KEYS: usize = 10;
+
+/// The protocol error for metadata keys that are not on the allow list
+/// (§7.3), in the order the client sent them. The metadata can hold many
+/// keys, so the message names the first ten and counts the rest.
+fn refused_keys_message(refused: &[&str]) -> String {
+    let named: Vec<String> = refused
+        .iter()
+        .take(MAX_REFUSED_KEYS)
+        .map(|key| format!("{key:?}"))
+        .collect();
+    let named = named.join(", ");
+    match refused.len() {
+        1 => format!("metadata key {named} is not on the server's allow list"),
+        n if n <= MAX_REFUSED_KEYS => {
+            format!("metadata keys {named} are not on the server's allow list")
+        }
+        n => format!(
+            "metadata keys {named} and {} more are not on the server's allow list",
+            n - MAX_REFUSED_KEYS
+        ),
     }
 }
 
@@ -1126,8 +1157,114 @@ mod tests {
     use bytes::Bytes;
     use futures::StreamExt;
 
-    use super::WebSocketDispatch;
+    use super::{Handshake, WebSocketConfig, WebSocketDispatch, refused_keys_message};
     use crate::{CodecFormat, ConnectError, RequestContext};
+
+    /// The effective headers, sorted by name, for a handshake with the
+    /// headers `x-both` and `x-hs` (twice) and the client's `metadata`, or
+    /// the protocol error's message.
+    fn effective(allowed: &[&str], metadata: &str) -> Result<String, String> {
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in [("x-both", "hs"), ("x-hs", "hs-1"), ("x-hs", "hs-2")] {
+            headers.append(name, http::HeaderValue::from_static(value));
+        }
+        let handshake = Handshake {
+            accepted_at: tokio::time::Instant::now(),
+            timeout: Ok(None),
+            codec: CodecFormat::Proto,
+            procedure: "/test.v1.EchoService/Echo".to_owned(),
+            headers,
+            extensions: http::Extensions::new(),
+            config: WebSocketConfig::new()
+                .with_allowed_headers(allowed.iter().copied())
+                .into(),
+        };
+        let request = handshake
+            .into_request(metadata.as_bytes(), WebSocketDispatch::default(), None)
+            .map_err(|err| err.error.message.unwrap_or_default())?;
+        let mut headers: Vec<String> = request
+            .headers()
+            .iter()
+            .filter(|(name, _)| *name != http::header::CONTENT_TYPE)
+            .map(|(name, value)| format!("{name}={}", value.to_str().unwrap()))
+            .collect();
+        headers.sort_by(|a, b| a.split('=').next().cmp(&b.split('=').next()));
+        Ok(headers.join(" "))
+    }
+
+    #[test]
+    fn request_metadata_must_be_on_the_allow_list() {
+        let handshake = "x-both=hs x-hs=hs-1 x-hs=hs-2";
+        let ok = |headers: &str| Ok(headers.to_owned());
+        let unlisted = |keys: &str| Err(format!("metadata {keys} not on the server's allow list"));
+        let reserved = |key: &str| {
+            Err(format!(
+                "metadata key {key:?} is reserved and may not be set by a client"
+            ))
+        };
+        let cases: &[(&[&str], &str, Result<String, String>)] = &[
+            // Handshake headers reach the RPC, listed or not.
+            (&[], "[]", ok(handshake)),
+            // A listed key is used, and replaces every handshake value.
+            (
+                &["X-New", "x-hs", "x-both", "cookie"],
+                r#"[["x-new","n"],["x-hs","m-2","m-1"]]"#,
+                ok("x-both=hs x-hs=m-2 x-hs=m-1 x-new=n"),
+            ),
+            (
+                &["forwarded", "x-forwarded-for", "x-real-ip"],
+                r#"[["x-real-ip","::1"],["forwarded","for=a"],["x-forwarded-for","a"]]"#,
+                ok("forwarded=for=a x-both=hs x-forwarded-for=a x-hs=hs-1 x-hs=hs-2 x-real-ip=::1"),
+            ),
+            // Any other key is refused, in the order of the metadata.
+            (&[], r#"[["x-new","n"]]"#, unlisted(r#"key "x-new" is"#)),
+            (&[], r#"[["x-both","m"]]"#, unlisted(r#"key "x-both" is"#)),
+            (
+                &["x-b"],
+                r#"[["x-c","1"],["x-b","1"],["x-a","1"]]"#,
+                unlisted(r#"keys "x-c", "x-a" are"#),
+            ),
+            // An entry is one exact name: no pattern, no prefix.
+            (
+                &["x-*", "x-n", "x-new-er"],
+                r#"[["x-*","1"],["x-new","n"]]"#,
+                unlisted(r#"key "x-new" is"#),
+            ),
+            // A reserved key is refused, listed or not; listing it is no error.
+            (&["cookie"], r#"[["cookie","a=b"]]"#, reserved("cookie")),
+            // The allow list is checked last.
+            (&[], r#"[["x-new","n"],["host","h"]]"#, reserved("host")),
+        ];
+        for (allowed, metadata, want) in cases {
+            assert_eq!(
+                effective(allowed, metadata),
+                *want,
+                "{allowed:?} {metadata}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_keys_message_names_the_first_ten() {
+        let keys = [
+            "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11", "k12", "k13",
+        ];
+        let ten = r#""k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10""#;
+        assert_eq!(
+            refused_keys_message(&keys[..10]),
+            format!("metadata keys {ten} are not on the server's allow list")
+        );
+        assert_eq!(
+            refused_keys_message(&keys),
+            format!("metadata keys {ten} and 3 more are not on the server's allow list")
+        );
+        // A long name is not cut.
+        let long = "k".repeat(300);
+        assert_eq!(
+            refused_keys_message(&[&long]),
+            format!("metadata key {long:?} is not on the server's allow list")
+        );
+    }
 
     #[tokio::test]
     async fn generated_stream_decoding_reports_an_undecodable_message() {

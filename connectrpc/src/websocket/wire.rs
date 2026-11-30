@@ -664,11 +664,6 @@ pub(crate) fn encode_metadata(headers: &HeaderMap, skip: impl Fn(&HeaderName) ->
 // Reserved request metadata names (§7.3.2)
 // ============================================================================
 
-/// The default infrastructure deny list: what a proxy in front of the server
-/// sets and a client must not be able to forge.
-pub(crate) const DEFAULT_INFRASTRUCTURE_HEADERS: &[&str] =
-    &["forwarded", "x-forwarded-*", "x-real-ip"];
-
 const FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
     "accept-charset",
     "accept-encoding",
@@ -696,16 +691,14 @@ const FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
     "x-method-override",
 ];
 
-/// Whether a client may not set `name` in its Leading-Metadata message.
-/// `name` is already lower-case, as `HeaderName` always is.
-pub(crate) fn is_reserved_request_key<S: AsRef<str>>(name: &str, infrastructure: &[S]) -> bool {
+/// Whether a client may not set `name` in its Leading-Metadata message,
+/// whatever the server's allow list says. `name` is already lower-case, as
+/// `HeaderName` always is.
+pub(crate) fn is_reserved_request_key(name: &str) -> bool {
     FORBIDDEN_REQUEST_HEADERS.contains(&name)
         || is_protocol_header(name)
         || name.starts_with("proxy-")
         || name.starts_with("sec-")
-        || infrastructure
-            .iter()
-            .any(|pattern| matches_pattern(name, pattern.as_ref()))
 }
 
 /// Whether a name is one the protocol controls (§7.3.2), so a client leaves
@@ -713,18 +706,6 @@ pub(crate) fn is_reserved_request_key<S: AsRef<str>>(name: &str, infrastructure:
 /// echoes.
 pub(crate) fn is_protocol_header(name: &str) -> bool {
     name.starts_with("connect-") || matches!(name, "content-type" | "content-encoding")
-}
-
-/// Match a lower-case name against a deny-list entry, where a trailing `*`
-/// matches any suffix.
-fn matches_pattern(name: &str, pattern: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => name
-            .as_bytes()
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes())),
-        None => name.eq_ignore_ascii_case(pattern),
-    }
 }
 
 // ============================================================================
@@ -1081,31 +1062,32 @@ mod tests {
     }
 
     #[test]
-    fn reserved_names_cover_all_three_classes() {
-        let infra: Vec<String> = DEFAULT_INFRASTRUCTURE_HEADERS
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
+    fn reserved_names_cover_both_classes() {
         for name in [
             "cookie",
             "host",
             "sec-websocket-key",
             "proxy-authorization",
+            "x-http-method",
             "x-http-method-override",
-            "forwarded",
-            "x-forwarded-for",
-            "x-real-ip",
+            "x-method-override",
             "connect-timeout-ms",
             "connect-anything",
             "content-type",
             "content-encoding",
         ] {
-            assert!(is_reserved_request_key(name, &infra), "{name}");
+            assert!(is_reserved_request_key(name), "{name}");
         }
-        for name in ["authorization", "acme-tenant", "user-agent", "x-forwarded"] {
-            assert!(!is_reserved_request_key(name, &infra), "{name}");
+        for name in [
+            "authorization",
+            "acme-tenant",
+            "user-agent",
+            "forwarded",
+            "x-forwarded-for",
+            "x-real-ip",
+        ] {
+            assert!(!is_reserved_request_key(name), "{name}");
         }
-        assert!(!is_reserved_request_key::<&str>("x-real-ip", &[]));
     }
 
     #[test]
@@ -1258,14 +1240,6 @@ mod tests {
         assert!(!header_has_token(&headers, &name, "close"));
         headers.insert(&name, HeaderValue::from_bytes(b"up\xffgrade").unwrap());
         assert!(!header_has_token(&headers, &name, "upgrade"));
-    }
-
-    #[test]
-    fn deny_patterns_never_cut_inside_a_character() {
-        assert!(matches_pattern("x-forwarded-for", "x-forwarded-*"));
-        assert!(matches_pattern("X-Real-IP", "x-real-ip"));
-        assert!(!matches_pattern("é", "x*"));
-        assert!(!matches_pattern("x", "xy*"));
     }
 
     #[test]
