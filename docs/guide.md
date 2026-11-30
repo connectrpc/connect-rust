@@ -1758,9 +1758,11 @@ On the server, turn it on for a service. Every registered procedure then answers
 ```rust,ignore
 use connectrpc::websocket::WebSocketConfig;
 
-let service = ConnectRpcService::new(router)
-    .with_websocket(WebSocketConfig::new());
-// or: Server::new(router).with_websocket(WebSocketConfig::new())
+let service = ConnectRpcService::new(router).with_websocket(
+    // The request headers that clients may send. None by default.
+    WebSocketConfig::new().with_allowed_headers(["authorization"]),
+);
+// or: Server::new(router).with_websocket(...)
 ```
 
 The handshake is an HTTP/1.1 upgrade, so the host must support hyper upgrades on HTTP/1.1 connections. The built-in `Server`, `server::serve_connection` and `axum::serve` all do. In your own accept loop, serve connections with hyper-util's `serve_connection_with_upgrades`, or `.with_upgrades()` on hyper's HTTP/1 connection; without it the handshake fails with a `500`. An h2c-only listener cannot accept a handshake. WebSocket over HTTP/2 (RFC 8441) is refused, so the built-in `Server` stops advertising it for a service with WebSocket enabled, and browsers on a TLS connection fall back to HTTP/1.1. With `connectrpc::axum::serve` or your own accept loop, do the same with `ConnectionConfig::with_http2_extended_connect(false)`.
