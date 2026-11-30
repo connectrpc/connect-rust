@@ -5,6 +5,8 @@ body: |-
     every registered procedure over WebSocket as well as HTTP, and
     `websocket::WebSocketTransport` is a client transport that carries any
     RPC kind, including full-duplex bidi, over its own WebSocket connection.
+    A server accepts request headers a client sends in its opening metadata
+    message only for the names given to `WebSocketConfig::with_allowed_headers`.
     `ConnectionConfig::with_http2_extended_connect` turns off the RFC 8441
     advertisement, which `Server` now does for a service with WebSocket
     enabled. Regenerate stubs with this release's `protoc-gen-connect-rust`

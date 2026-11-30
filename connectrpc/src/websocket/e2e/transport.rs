@@ -24,30 +24,43 @@ fn spec(method: &'static str, stream_type: StreamType) -> Spec {
     Spec::client(method, stream_type)
 }
 
-// A hand-driven server for the proto codec. tungstenite fixes the
-// callback's error type, so the large error cannot be avoided.
+// A hand-driven server for the proto codec, with the handshake's headers.
+// tungstenite fixes the callback's error type, so the large error cannot be
+// avoided.
 #[allow(clippy::result_large_err)]
-async fn accept_proto(
+async fn accept_proto_with_handshake(
     listener: &tokio::net::TcpListener,
-) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    http::HeaderMap,
+) {
     let (tcp, _) = listener.accept().await.unwrap();
+    let mut handshake = http::HeaderMap::new();
     let callback =
-        |_: &tokio_tungstenite::tungstenite::handshake::server::Request,
+        |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
          mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+            handshake = request.headers().clone();
             response.headers_mut().insert(
                 "sec-websocket-protocol",
                 http::HeaderValue::from_static("connectrpc.1+proto"),
             );
             Ok(response)
         };
-    tokio_tungstenite::accept_hdr_async(tcp, callback)
+    let ws = tokio_tungstenite::accept_hdr_async(tcp, callback)
         .await
-        .unwrap()
+        .unwrap();
+    (ws, handshake)
+}
+
+async fn accept_proto(
+    listener: &tokio::net::TcpListener,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    accept_proto_with_handshake(listener).await.0
 }
 
 #[tokio::test]
 async fn unary_round_trip_carries_metadata() {
-    let (addr, _) = serve(WebSocketConfig::new()).await;
+    let (addr, _) = serve(WebSocketConfig::new().with_allowed_headers(["acme-tenant"])).await;
     let transport = WebSocketTransport::plaintext();
     for config in [
         client_config(addr),
@@ -491,6 +504,57 @@ async fn client_rejects_reserved_headers_before_dialing() {
     .await
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidArgument, "{err}");
+}
+
+/// The client's `M` holds the caller's headers and nothing else, except a
+/// `user-agent`, which goes on the handshake. Names that are not reserved
+/// are left to the server's allow list.
+#[tokio::test]
+async fn client_metadata_is_the_callers_headers() {
+    let sent = [
+        ("forwarded", "for=a"),
+        ("x-forwarded-for", "a"),
+        ("x-real-ip", "b"),
+        ("user-agent", "ua"),
+        ("user-agent", "ua2"),
+    ];
+    let all = r#"M[["forwarded","for=a"],["x-forwarded-for","a"],["x-real-ip","b"]]"#;
+    let cases: [(_, _, &[&str]); 2] = [(&sent[..0], "M[]", &[]), (&sent[..], all, &["ua", "ua2"])];
+    for (headers, want, want_user_agent) in cases {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut ws, handshake) = accept_proto_with_handshake(&listener).await;
+            let _ = first_tx.send((ws.next().await, handshake));
+            let _ = ws.send(Message::Text("M[]".into())).await;
+            let _ = ws.send(Message::Text("S{}".into())).await;
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let mut options = CallOptions::default();
+        for (name, value) in headers {
+            options = options.with_header(*name, *value);
+        }
+        let _ = call_unary::<_, _, StringValueView<'static>>(
+            &WebSocketTransport::plaintext(),
+            &client_config(addr),
+            spec("/test.v1.EchoService/Echo", StreamType::Unary),
+            StringValue::from("x"),
+            options,
+        )
+        .await;
+        let first = tokio::time::timeout(Duration::from_secs(5), first_rx)
+            .await
+            .expect("the client sent no first message");
+        let (first, handshake) = first.unwrap();
+        assert_eq!(first.unwrap().unwrap(), Message::Text(want.into()));
+        let user_agent: Vec<&str> = handshake
+            .get_all("user-agent")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(user_agent, want_user_agent);
+    }
 }
 
 #[tokio::test]
