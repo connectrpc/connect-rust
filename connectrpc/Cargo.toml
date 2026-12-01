@@ -166,15 +166,14 @@ client-tls = [
 # Convenience meta-feature: enable both server and client TLS
 tls = ["server-tls", "client-tls"]
 
-# Connect-over-WebSocket. Serving it needs only this feature (the upgrade
-# comes from whatever hyper-based server hosts the service); the client
-# transport additionally needs `client`, and `wss://` needs `client-tls`.
+# Connect over WebSocket, on the server. The upgrade comes from whatever
+# hyper-based server hosts the service. There is no WebSocket client
+# transport.
 websocket = [
     "dep:tokio-tungstenite",
     "dep:hyper",
     "dep:hyper-util",
     "hyper-util/tokio",
-    "tokio/net",
 ]
 
 # Framework integrations

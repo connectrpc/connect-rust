@@ -1,9 +1,11 @@
 //! Connect over WebSocket.
 //!
-//! This module carries the Connect protocol over a WebSocket connection
+//! This module serves the Connect protocol over a WebSocket connection
 //! (RFC 6455), one RPC per connection. Its main use is full-duplex
 //! streaming from browsers, whose `fetch` cannot stream a request body, and
 //! long-lived streams that pass through proxies which buffer HTTP bodies.
+//! Only the server side is provided; there is no WebSocket client
+//! transport.
 //!
 //! # Server
 //!
@@ -52,13 +54,6 @@
 //! `serve_connection`, turn it off with
 //! `ConnectionConfig::with_http2_extended_connect`.
 //!
-//! # Client
-//!
-//! With the `client` feature, `WebSocketTransport` is a
-//! [`ClientTransport`](crate::client::ClientTransport) for generated
-//! clients. It carries every RPC kind, unary included, over its own
-//! WebSocket connection.
-//!
 //! # Close codes and errors
 //!
 //! The server ends every RPC whose client is still connected with an `S`
@@ -82,25 +77,6 @@
 //! oversized message as `resource_exhausted`. A text message that is not
 //! UTF-8 closes the connection with 1007 and no `S`.
 //!
-//! The client transport closes with:
-//!
-//! - 1000 when the RPC completes or the caller gives up on it;
-//! - 3102 when the server broke the protocol, since a browser cannot send
-//!   1002, with a Close reason that says how; the RPC fails with `internal`;
-//! - 3102 when a response message does not decode, with the decoder's
-//!   message as the reason; the RPC fails with `invalid_argument`. A unary
-//!   or client-streaming RPC closes after the server's `S`, a stream as soon
-//!   as the caller's `message()` fails, so no later message arrives. A
-//!   message over the caller's element memory limit is `resource_exhausted`
-//!   and not a protocol error;
-//! - 3102 with the reason "client error" after a local failure;
-//! - 1007 after a text message that is not UTF-8, which fails the RPC with
-//!   `internal`, and 1009 after an oversized message, which fails it with
-//!   `resource_exhausted`.
-//!
-//! A connection that ends without `S` fails the RPC with `unavailable`, or
-//! `internal` after 1007 and `resource_exhausted` after 1009.
-//!
 //! # What is not supported
 //!
 //! - `permessage-deflate`: no compression is negotiated in either
@@ -109,8 +85,8 @@
 //!   handshake must be HTTP/1.1.
 //! - Without the `json` feature only `connectrpc.1+proto` is served; a
 //!   handshake that offers only `connectrpc.1+json` gets `400`.
-//! - The client transport is not built for `wasm32`. In a browser, use the
-//!   browser's own `WebSocket` through a JavaScript Connect client.
+//! - A WebSocket client transport. In a browser, use the browser's own
+//!   `WebSocket` through a JavaScript Connect client.
 //!
 //! [`Interceptor`]: crate::Interceptor
 
@@ -119,14 +95,6 @@ use std::time::Duration;
 
 pub(crate) mod server;
 mod wire;
-
-#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
-mod client;
-#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
-pub(crate) use client::DecodeReport;
-#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
-#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
-pub use client::{DEFAULT_HANDSHAKE_TIMEOUT, WebSocketBody, WebSocketTransport};
 
 #[cfg(all(test, feature = "server", feature = "json"))]
 mod e2e;

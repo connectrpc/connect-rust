@@ -1,10 +1,9 @@
 kind: Added
 body: |-
-    Connect over WebSocket, behind the new `websocket` feature.
+    Connect over WebSocket on the server, behind the new `websocket` feature.
     `ConnectRpcService::with_websocket` (and `Server::with_websocket`) serves
-    every registered procedure over WebSocket as well as HTTP, and
-    `websocket::WebSocketTransport` is a client transport that carries any
-    RPC kind, including full-duplex bidi, over its own WebSocket connection.
+    every registered procedure over WebSocket as well as HTTP. There is no
+    WebSocket client transport.
     A server accepts request headers a client sends in its opening metadata
     message only for the names given to `WebSocketConfig::with_allowed_headers`.
     `ConnectionConfig::with_http2_extended_connect` turns off the RFC 8441

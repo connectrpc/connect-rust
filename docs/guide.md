@@ -81,7 +81,7 @@ The runtime is feature-gated so you only pay for what you use:
 | `server-tls` | no | TLS for the built-in server |
 | `tls` | no | Convenience alias for both `server-tls` + `client-tls` |
 | `axum` | no | Axum integration (`Router::into_axum_service`, `Router::into_axum_router`) |
-| `websocket` | no | Connect over WebSocket: `ConnectRpcService::with_websocket` on the server, and with `client` the `WebSocketTransport` — see [Connect over WebSocket](#connect-over-websocket) |
+| `websocket` | no | Serve Connect over WebSocket: `ConnectRpcService::with_websocket` — see [Connect over WebSocket](#connect-over-websocket) |
 
 Common combinations:
 
@@ -1751,7 +1751,7 @@ per connection and an ACL keyed on it.
 
 ## Connect over WebSocket
 
-The `websocket` feature carries the Connect protocol over a WebSocket connection, one RPC per connection. It gives browsers full-duplex bidi streaming, which `fetch` cannot do, and keeps long-lived streams working through proxies that buffer HTTP bodies.
+The `websocket` feature serves the Connect protocol over a WebSocket connection, one RPC per connection. It gives browsers full-duplex bidi streaming, which `fetch` cannot do, and keeps long-lived streams working through proxies that buffer HTTP bodies. It is server-only: connectrpc has no WebSocket client transport.
 
 On the server, turn it on for a service. Every registered procedure then answers both Connect over HTTP and Connect over WebSocket at the same path; the upgrade headers tell them apart:
 
@@ -1784,20 +1784,6 @@ Things that differ from HTTP:
 - **Keep-alive.** The server pings every 30 seconds (`with_keep_alive`) and closes a connection that has been silent for `with_keep_alive_timeout`.
 - **No compression.** `permessage-deflate` is not negotiated and there is no message-level compression.
 - **Path prefix.** Some load balancers need WebSocket traffic on its own URL space. `with_path_prefix("ws")` serves WebSocket only under `/ws/{service}/{method}` and plain HTTP only at the bare paths. WebSocket clients put the prefix in their base URL (`http://host/ws`).
-
-On the client, `WebSocketTransport` (with the `client` feature; `client-tls` for `wss://`) is a `ClientTransport` for generated clients. Point the `ClientConfig` at the server's `http://` or `https://` address and it switches to `ws://` or `wss://`:
-
-```rust,ignore
-use connectrpc::websocket::WebSocketTransport;
-
-let transport = WebSocketTransport::plaintext(); // or ::with_tls(tls_config)
-let config = ClientConfig::new("http://localhost:8080".parse()?);
-let client = ChatServiceClient::new(transport, config);
-```
-
-For a server with a WebSocket path prefix, put the prefix in this client's base URL (`http://localhost:8080/ws`) and keep the bare URL for any `HttpClient`, since the prefixed paths refuse plain HTTP.
-
-It carries every RPC kind, unary included, each on its own connection, so use it where WebSocket buys something — usually bidi streaming — and an `HttpClient` for the rest. It sends the caller's request headers as request metadata and adds none of its own, so the server's allow list must name them; a caller's `User-Agent` goes on the handshake instead. It rejects reserved names (`Cookie`, `Origin`, `Sec-*`, ...) with `invalid_argument` before dialing, leaves out `Host`, `Content-Type` and `Connect-*`, and undoes any request compression set on the `ClientConfig`. A response message that fails to decode is `invalid_argument` over WebSocket, where it is `internal` over HTTP, as the WebSocket protocol requires; the server sent the bad message either way, so treat it like `internal` when deciding whether the caller is at fault.
 
 ## Health checking
 

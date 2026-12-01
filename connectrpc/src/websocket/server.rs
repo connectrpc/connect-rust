@@ -40,7 +40,7 @@ use tower::Service;
 use super::WebSocketConfig;
 use super::WebSocketRpc;
 use super::wire::{
-    self, Fault, Marker, Outbound, Side, WireError, close_code, decode_metadata, encode_metadata,
+    self, Fault, Marker, Outbound, WireError, close_code, decode_metadata, encode_metadata,
     is_protocol_header, is_reserved_request_key,
 };
 use crate::codec::CodecFormat;
@@ -361,7 +361,7 @@ enum End {
 
 impl From<WireError> for End {
     fn from(err: WireError) -> Self {
-        let code = err.fault.close_code(Side::Server);
+        let code = err.fault.close_code();
         match err.fault {
             // The peer cannot be trusted to read a text message (§6.1).
             Fault::Encoding => End::Abort(code, err.error.message.unwrap_or_default()),
@@ -613,7 +613,7 @@ impl Session {
         if out.ended {
             return Ok(());
         }
-        let Some(message) = wire::classify(message, Side::Server, self.codec)? else {
+        let Some(message) = wire::classify(message, self.codec)? else {
             return Ok(());
         };
         match handshake.take() {

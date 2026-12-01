@@ -1,6 +1,6 @@
-//! The Connect-over-WebSocket wire format shared by the server session and
-//! the client transport: message markers, the Leading-Metadata JSON object,
-//! the names a client may not set, and the close codes.
+//! The Connect-over-WebSocket wire format the server session speaks: message
+//! markers, the Leading-Metadata JSON object, the names a client may not set,
+//! and the close codes.
 
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
@@ -42,18 +42,6 @@ impl Marker {
     }
 }
 
-/// Which side of the connection is reading, so a marker valid only in the
-/// other direction is rejected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Side {
-    Server,
-    #[cfg_attr(
-        not(all(feature = "client", not(target_arch = "wasm32"))),
-        allow(dead_code)
-    )]
-    Client,
-}
-
 /// What kind of mistake a peer made. It selects the close code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fault {
@@ -67,15 +55,12 @@ pub(crate) enum Fault {
 }
 
 impl Fault {
-    /// The close code the reading side sends for this fault (§13). Only a
-    /// protocol error differs by side: a client sends 3102, since a browser
-    /// cannot send 1002.
-    pub(crate) fn close_code(self, side: Side) -> u16 {
-        match (self, side) {
-            (Self::Protocol, Side::Server) => close_code::PROTOCOL_ERROR,
-            (Self::Protocol, Side::Client) => close_code::CLIENT_ERROR,
-            (Self::Encoding, _) => close_code::INVALID_PAYLOAD,
-            (Self::TooLarge, _) => close_code::MESSAGE_TOO_BIG,
+    /// The close code the server sends for this fault (§13).
+    pub(crate) fn close_code(self) -> u16 {
+        match self {
+            Self::Protocol => close_code::PROTOCOL_ERROR,
+            Self::Encoding => close_code::INVALID_PAYLOAD,
+            Self::TooLarge => close_code::MESSAGE_TOO_BIG,
         }
     }
 }
@@ -88,7 +73,7 @@ pub(crate) struct WireError {
 }
 
 impl WireError {
-    /// A fault found by either side. Both report a peer's protocol error as
+    /// A fault in the client's messages. A protocol error is reported as
     /// `internal` (§5), and an oversized message as `resource_exhausted`.
     pub(crate) fn new(fault: Fault, message: impl Into<String>) -> Self {
         let code = match fault {
@@ -124,9 +109,6 @@ pub(crate) mod close_code {
     pub(crate) const INVALID_PAYLOAD: u16 = 1007;
     pub(crate) const MESSAGE_TOO_BIG: u16 = 1009;
     pub(crate) const INTERNAL_ERROR: u16 = 1011;
-    /// What a client sends for a protocol or local error, since a browser
-    /// can send only 1000 and 3000–4999 (§13).
-    pub(crate) const CLIENT_ERROR: u16 = 3102;
 }
 
 /// The longest Close-frame reason RFC 6455 allows, in bytes.
@@ -152,7 +134,7 @@ pub(crate) struct WireMessage {
     pub(crate) payload: Bytes,
 }
 
-/// Classify a data message read by `side` under `codec`. `Ok(None)` is a
+/// Classify a data message a client sent under `codec`. `Ok(None)` is a
 /// control message (Ping, Pong, Close, raw frame), which carries no marker.
 ///
 /// Every rule of the spec's §5 and §6.1 that can be checked without
@@ -161,7 +143,6 @@ pub(crate) struct WireMessage {
 /// not have.
 pub(crate) fn classify(
     message: Message,
-    side: Side,
     codec: CodecFormat,
 ) -> Result<Option<WireMessage>, WireError> {
     let (data, binary) = match message {
@@ -172,16 +153,12 @@ pub(crate) fn classify(
     let Some(&first) = data.first() else {
         return Err(WireError::protocol("empty message has no marker"));
     };
-    let marker = match (first, side) {
-        (b'B', _) => Marker::Body,
-        (b'M', _) => Marker::Metadata,
-        (b'S', Side::Client) => Marker::ServerEnd,
-        (b'C', Side::Server) => Marker::ClientEnd,
-        (b'S' | b'C', _) => {
-            return Err(WireError::protocol(format!(
-                "marker '{}' is not valid in this direction",
-                first as char
-            )));
+    let marker = match first {
+        b'B' => Marker::Body,
+        b'M' => Marker::Metadata,
+        b'C' => Marker::ClientEnd,
+        b'S' => {
+            return Err(WireError::protocol("marker 'S' is sent only by a server"));
         }
         _ => {
             return Err(WireError::protocol(format!("unknown marker 0x{first:02x}")));
@@ -198,11 +175,8 @@ pub(crate) fn classify(
         )));
     }
     match marker {
-        Marker::Metadata | Marker::ServerEnd if payload.is_empty() => {
-            return Err(WireError::protocol(format!(
-                "'{}' message has no JSON payload",
-                first as char
-            )));
+        Marker::Metadata if payload.is_empty() => {
+            return Err(WireError::protocol("'M' message has no JSON payload"));
         }
         Marker::ClientEnd if !payload.is_empty() => {
             return Err(WireError::protocol("'C' message carries a payload"));
@@ -264,15 +238,6 @@ pub(crate) struct Outbound {
 }
 
 impl Outbound {
-    /// Whether nothing is queued, so the caller may produce more.
-    #[cfg_attr(
-        not(all(feature = "client", not(target_arch = "wasm32"))),
-        allow(dead_code)
-    )]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-
     /// The payload bytes queued and not yet handed to the sink.
     pub(crate) fn queued_bytes(&self) -> usize {
         self.queued_bytes
@@ -723,17 +688,6 @@ pub(crate) const TIMEOUT_PARAM: &str = "connect-timeout-ms";
 /// The longest deadline the parameter can carry: ten decimal digits (§11).
 pub(crate) const MAX_TIMEOUT_MILLIS: u64 = 9_999_999_999;
 
-#[cfg_attr(
-    not(all(feature = "client", not(target_arch = "wasm32"))),
-    allow(dead_code)
-)]
-pub(crate) fn subprotocol_token(codec: CodecFormat) -> &'static str {
-    match codec {
-        CodecFormat::Json => SUBPROTOCOL_JSON,
-        CodecFormat::Proto => SUBPROTOCOL_PROTO,
-    }
-}
-
 /// Select the codec for a handshake (§4.3): the first offered token whose
 /// codec this server supports, skipping any it does not recognize. Returns
 /// the codec and the token exactly as offered, which the server echoes.
@@ -824,23 +778,13 @@ mod tests {
     }
 
     #[test]
-    fn classify_accepts_each_marker_in_its_direction() {
-        let m = classify(text("M[]"), Side::Server, CodecFormat::Json)
-            .unwrap()
-            .unwrap();
+    fn classify_accepts_each_client_marker() {
+        let m = classify(text("M[]"), CodecFormat::Json).unwrap().unwrap();
         assert_eq!(m.marker, Marker::Metadata);
         assert_eq!(&m.payload[..], b"[]");
-        let c = classify(text("C"), Side::Server, CodecFormat::Proto)
-            .unwrap()
-            .unwrap();
+        let c = classify(text("C"), CodecFormat::Proto).unwrap().unwrap();
         assert_eq!(c.marker, Marker::ClientEnd);
-        let s = classify(text("S{}"), Side::Client, CodecFormat::Proto)
-            .unwrap()
-            .unwrap();
-        assert_eq!(s.marker, Marker::ServerEnd);
-        let b = classify(binary(b"B"), Side::Client, CodecFormat::Proto)
-            .unwrap()
-            .unwrap();
+        let b = classify(binary(b"B"), CodecFormat::Proto).unwrap().unwrap();
         assert_eq!(b.marker, Marker::Body);
         assert!(b.payload.is_empty());
     }
@@ -848,20 +792,14 @@ mod tests {
     #[test]
     fn classify_ignores_control_messages() {
         let ping = Message::Ping(Bytes::new());
-        assert!(
-            classify(ping, Side::Server, CodecFormat::Proto)
-                .unwrap()
-                .is_none()
-        );
+        assert!(classify(ping, CodecFormat::Proto).unwrap().is_none());
     }
 
     #[test]
-    fn classify_rejects_markers_from_the_wrong_direction() {
-        let err = classify(text("S{}"), Side::Server, CodecFormat::Json).unwrap_err();
+    fn classify_rejects_a_server_marker() {
+        let err = classify(text("S{}"), CodecFormat::Json).unwrap_err();
         assert_eq!(err.fault, Fault::Protocol);
         assert_eq!(err.error.code, ErrorCode::Internal);
-        let err = classify(text("C"), Side::Client, CodecFormat::Json).unwrap_err();
-        assert_eq!(err.fault, Fault::Protocol);
     }
 
     #[test]
@@ -873,7 +811,7 @@ mod tests {
             binary(b""),
             text(""),
         ] {
-            let err = classify(message, Side::Server, CodecFormat::Proto).unwrap_err();
+            let err = classify(message, CodecFormat::Proto).unwrap_err();
             assert_eq!(err.fault, Fault::Protocol);
         }
     }
@@ -890,7 +828,7 @@ mod tests {
             (binary(b"M[]"), CodecFormat::Proto, "expected a text frame"),
             (binary(b"C"), CodecFormat::Proto, "expected a text frame"),
         ] {
-            let err = classify(message, Side::Server, codec).unwrap_err();
+            let err = classify(message, codec).unwrap_err();
             assert_eq!(err.fault, Fault::Protocol);
             let message = err.error.message.unwrap_or_default();
             assert!(message.contains(expected), "{message}");
@@ -899,17 +837,13 @@ mod tests {
 
     #[test]
     fn classify_checks_payload_presence() {
-        for (message, side) in [
-            (text("M"), Side::Client),
-            (text("S"), Side::Client),
-            (text("C{}"), Side::Server),
-        ] {
-            let err = classify(message, side, CodecFormat::Json).unwrap_err();
+        for message in [text("M"), text("C{}")] {
+            let err = classify(message, CodecFormat::Json).unwrap_err();
             assert_eq!(err.fault, Fault::Protocol);
         }
-        assert!(classify(text("C"), Side::Server, CodecFormat::Json).is_ok());
+        assert!(classify(text("C"), CodecFormat::Json).is_ok());
         // An empty body is the codec's to reject (§6.1).
-        assert!(classify(text("B"), Side::Client, CodecFormat::Json).is_ok());
+        assert!(classify(text("B"), CodecFormat::Json).is_ok());
     }
 
     #[test]
@@ -927,12 +861,9 @@ mod tests {
 
     #[test]
     fn close_codes_follow_the_fault() {
-        assert_eq!(Fault::Protocol.close_code(Side::Server), 1002);
-        assert_eq!(Fault::Protocol.close_code(Side::Client), 3102);
-        for side in [Side::Server, Side::Client] {
-            assert_eq!(Fault::Encoding.close_code(side), 1007);
-            assert_eq!(Fault::TooLarge.close_code(side), 1009);
-        }
+        assert_eq!(Fault::Protocol.close_code(), 1002);
+        assert_eq!(Fault::Encoding.close_code(), 1007);
+        assert_eq!(Fault::TooLarge.close_code(), 1009);
     }
 
     #[test]
@@ -1250,7 +1181,7 @@ mod tests {
         assert_eq!(outbound.queued_bytes(), 5);
         outbound.clear();
         assert_eq!(outbound.queued_bytes(), 0);
-        assert!(outbound.is_empty());
+        assert!(!outbound.is_busy());
     }
 
     #[tokio::test]
