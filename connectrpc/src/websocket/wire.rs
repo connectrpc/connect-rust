@@ -1,6 +1,6 @@
 //! The Connect-over-WebSocket wire format the server session speaks: message
 //! markers, the Leading-Metadata JSON object, the names a client may not set,
-//! and the close codes.
+//! and the frames the server writes.
 
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
@@ -16,19 +16,19 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig as FrameConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::frame::{CloseFrame, Utf8Bytes};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::codec::CodecFormat;
 use crate::error::{ConnectError, ErrorCode};
 
-/// The single byte that opens every message and names its type.
+/// The marker byte that opens a message the server sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Marker {
     Body,
     Metadata,
     ServerEnd,
-    ClientEnd,
 }
 
 impl Marker {
@@ -37,9 +37,16 @@ impl Marker {
             Self::Body => b'B',
             Self::Metadata => b'M',
             Self::ServerEnd => b'S',
-            Self::ClientEnd => b'C',
         }
     }
+}
+
+/// The marker of a message a client sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientMarker {
+    Body,
+    Metadata,
+    End,
 }
 
 /// What kind of mistake a peer made. It selects the close code.
@@ -56,11 +63,11 @@ pub(crate) enum Fault {
 
 impl Fault {
     /// The close code the server sends for this fault (§13).
-    pub(crate) fn close_code(self) -> u16 {
+    pub(crate) fn close_code(self) -> CloseCode {
         match self {
-            Self::Protocol => close_code::PROTOCOL_ERROR,
-            Self::Encoding => close_code::INVALID_PAYLOAD,
-            Self::TooLarge => close_code::MESSAGE_TOO_BIG,
+            Self::Protocol => CloseCode::Protocol,
+            Self::Encoding => CloseCode::Invalid,
+            Self::TooLarge => CloseCode::Size,
         }
     }
 }
@@ -101,28 +108,18 @@ impl WireError {
     }
 }
 
-/// The WebSocket close codes the protocol uses (§13).
-pub(crate) mod close_code {
-    pub(crate) const NORMAL: u16 = 1000;
-    pub(crate) const GOING_AWAY: u16 = 1001;
-    pub(crate) const PROTOCOL_ERROR: u16 = 1002;
-    pub(crate) const INVALID_PAYLOAD: u16 = 1007;
-    pub(crate) const MESSAGE_TOO_BIG: u16 = 1009;
-    pub(crate) const INTERNAL_ERROR: u16 = 1011;
-}
-
 /// The longest Close-frame reason RFC 6455 allows, in bytes.
 const MAX_CLOSE_REASON: usize = 123;
 
 /// A Close frame with `code`, and `reason` cut to the length the frame can
 /// carry without splitting a character.
-pub(crate) fn close_frame(code: u16, reason: &str) -> CloseFrame {
+pub(crate) fn close_frame(code: CloseCode, reason: &str) -> CloseFrame {
     let mut end = reason.len().min(MAX_CLOSE_REASON);
     while !reason.is_char_boundary(end) {
         end -= 1;
     }
     CloseFrame {
-        code: code.into(),
+        code,
         reason: reason[..end].into(),
     }
 }
@@ -130,7 +127,7 @@ pub(crate) fn close_frame(code: u16, reason: &str) -> CloseFrame {
 /// One application message with its marker removed.
 #[derive(Debug)]
 pub(crate) struct WireMessage {
-    pub(crate) marker: Marker,
+    pub(crate) marker: ClientMarker,
     pub(crate) payload: Bytes,
 }
 
@@ -154,9 +151,9 @@ pub(crate) fn classify(
         return Err(WireError::protocol("empty message has no marker"));
     };
     let marker = match first {
-        b'B' => Marker::Body,
-        b'M' => Marker::Metadata,
-        b'C' => Marker::ClientEnd,
+        b'B' => ClientMarker::Body,
+        b'M' => ClientMarker::Metadata,
+        b'C' => ClientMarker::End,
         b'S' => {
             return Err(WireError::protocol("marker 'S' is sent only by a server"));
         }
@@ -165,7 +162,7 @@ pub(crate) fn classify(
         }
     };
     let payload = data.slice(1..);
-    let want_binary = marker == Marker::Body && codec == CodecFormat::Proto;
+    let want_binary = marker == ClientMarker::Body && codec == CodecFormat::Proto;
     if binary != want_binary {
         return Err(WireError::protocol(format!(
             "'{}' message arrived in a {} frame; expected a {} frame",
@@ -175,10 +172,10 @@ pub(crate) fn classify(
         )));
     }
     match marker {
-        Marker::Metadata if payload.is_empty() => {
+        ClientMarker::Metadata if payload.is_empty() => {
             return Err(WireError::protocol("'M' message has no JSON payload"));
         }
-        Marker::ClientEnd if !payload.is_empty() => {
+        ClientMarker::End if !payload.is_empty() => {
             return Err(WireError::protocol("'C' message carries a payload"));
         }
         _ => {}
@@ -313,6 +310,15 @@ pub(crate) async fn reserve<T>(tx: Option<&mpsc::Sender<T>>) -> Option<mpsc::Own
     tx?.clone().reserve_owned().await.ok()
 }
 
+/// How a `connect-` key starts in JSON text.
+const CONNECT_KEY_PREFIX: &[u8] = b"\"connect-";
+
+/// Whether `json` may hold a `connect-` key, without parsing it.
+fn may_have_connect_key(json: &[u8]) -> bool {
+    json.windows(CONNECT_KEY_PREFIX.len())
+        .any(|window| window == CONNECT_KEY_PREFIX)
+}
+
 /// Fail an End-of-Stream payload whose metadata has a `connect-` key, which a
 /// server must not send (§9): the keys are left out, and the error `error`
 /// builds from the first key replaces the payload's. `None` if there is none.
@@ -320,7 +326,7 @@ pub(crate) fn fail_connect_metadata(
     json: &[u8],
     error: impl FnOnce(&str) -> Bytes,
 ) -> Option<Bytes> {
-    if !json.windows(9).any(|w| w == b"\"connect-") {
+    if !may_have_connect_key(json) {
         return None;
     }
     let mut value = serde_json::from_slice::<serde_json::Value>(json).ok()?;
@@ -335,10 +341,10 @@ pub(crate) fn fail_connect_metadata(
     serde_json::to_vec(&value).ok().map(Bytes::from)
 }
 
-/// An End-of-Stream payload without the `connect-` metadata keys no peer
-/// may send (§9). It is parsed only when one may be present.
+/// An End-of-Stream payload without the `connect-` metadata keys a server
+/// must not send (§9). It is parsed only when one may be present.
 pub(crate) fn without_connect_metadata(json: Bytes) -> Bytes {
-    if !json.windows(9).any(|w| w == b"\"connect-") {
+    if !may_have_connect_key(&json) {
         return json;
     }
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&json) else {
@@ -593,14 +599,11 @@ fn metadata_value(value: &str) -> Option<HeaderValue> {
 }
 
 /// Encode `headers` as a Leading-Metadata array, leaving out names `skip`
-/// rejects, the `connect-` names no peer may send (§7.3.2), and values that
-/// are not text. Values are trimmed, and `-bin` ones unpadded (§7.3.1).
+/// rejects and values that are not text. Values are trimmed, and `-bin` ones
+/// unpadded (§7.3.1).
 pub(crate) fn encode_metadata(headers: &HeaderMap, skip: impl Fn(&HeaderName) -> bool) -> Bytes {
     let mut entries = Vec::new();
-    for name in headers.keys() {
-        if skip(name) || name.as_str().starts_with("connect-") {
-            continue;
-        }
+    for name in headers.keys().filter(|name| !skip(name)) {
         let binary = name.as_str().ends_with("-bin");
         let mut entry = vec![serde_json::Value::String(name.as_str().to_owned())];
         entry.extend(
@@ -666,9 +669,8 @@ pub(crate) fn is_reserved_request_key(name: &str) -> bool {
         || name.starts_with("sec-")
 }
 
-/// Whether a name is one the protocol controls (§7.3.2), so a client leaves
-/// it out of the metadata it sends and a server out of the metadata it
-/// echoes.
+/// Whether a name is one the protocol controls (§7.3.2), so a client may
+/// not set it and the server leaves it out of the metadata it sends.
 pub(crate) fn is_protocol_header(name: &str) -> bool {
     name.starts_with("connect-") || matches!(name, "content-type" | "content-encoding")
 }
@@ -691,14 +693,14 @@ pub(crate) const MAX_TIMEOUT_MILLIS: u64 = 9_999_999_999;
 /// Select the codec for a handshake (§4.3): the first offered token whose
 /// codec this server supports, skipping any it does not recognize. Returns
 /// the codec and the token exactly as offered, which the server echoes.
-pub(crate) fn negotiate_subprotocol(headers: &HeaderMap) -> Option<(CodecFormat, String)> {
+pub(crate) fn negotiate_subprotocol(headers: &HeaderMap) -> Option<(CodecFormat, HeaderValue)> {
     headers
         .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .map(str::trim)
-        .find_map(|token| Some((supported_codec(token)?, token.to_owned())))
+        .find_map(|token| Some((supported_codec(token)?, HeaderValue::from_str(token).ok()?)))
 }
 
 fn supported_codec(token: &str) -> Option<CodecFormat> {
@@ -780,12 +782,12 @@ mod tests {
     #[test]
     fn classify_accepts_each_client_marker() {
         let m = classify(text("M[]"), CodecFormat::Json).unwrap().unwrap();
-        assert_eq!(m.marker, Marker::Metadata);
+        assert_eq!(m.marker, ClientMarker::Metadata);
         assert_eq!(&m.payload[..], b"[]");
         let c = classify(text("C"), CodecFormat::Proto).unwrap().unwrap();
-        assert_eq!(c.marker, Marker::ClientEnd);
+        assert_eq!(c.marker, ClientMarker::End);
         let b = classify(binary(b"B"), CodecFormat::Proto).unwrap().unwrap();
-        assert_eq!(b.marker, Marker::Body);
+        assert_eq!(b.marker, ClientMarker::Body);
         assert!(b.payload.is_empty());
     }
 
@@ -861,29 +863,32 @@ mod tests {
 
     #[test]
     fn close_codes_follow_the_fault() {
-        assert_eq!(Fault::Protocol.close_code(), 1002);
-        assert_eq!(Fault::Encoding.close_code(), 1007);
-        assert_eq!(Fault::TooLarge.close_code(), 1009);
+        assert_eq!(Fault::Protocol.close_code(), CloseCode::Protocol);
+        assert_eq!(Fault::Encoding.close_code(), CloseCode::Invalid);
+        assert_eq!(Fault::TooLarge.close_code(), CloseCode::Size);
     }
 
     #[test]
     fn close_reason_fits_the_frame() {
-        let frame = close_frame(3102, "short");
+        let frame = close_frame(CloseCode::Protocol, "short");
         assert_eq!(frame.reason.as_str(), "short");
         let long = "é".repeat(100);
-        let frame = close_frame(3102, &long);
+        let frame = close_frame(CloseCode::Protocol, &long);
         assert!(frame.reason.len() <= 123);
         assert!(long.starts_with(frame.reason.as_str()));
 
         let exact = "a".repeat(123);
-        assert_eq!(close_frame(1002, &exact).reason.as_str(), exact);
+        assert_eq!(
+            close_frame(CloseCode::Protocol, &exact).reason.as_str(),
+            exact
+        );
         // A four-byte character that would straddle byte 123 is dropped whole.
         let straddle = format!("{}🦀", "a".repeat(121));
         assert_eq!(
-            close_frame(1002, &straddle).reason.as_str(),
+            close_frame(CloseCode::Protocol, &straddle).reason.as_str(),
             "a".repeat(121)
         );
-        assert_eq!(close_frame(1000, "").reason.as_str(), "");
+        assert_eq!(close_frame(CloseCode::Normal, "").reason.as_str(), "");
     }
 
     #[test]
@@ -1035,17 +1040,26 @@ mod tests {
         };
         assert_eq!(
             offer(&["connectrpc.1+proto"]),
-            Some((CodecFormat::Proto, "connectrpc.1+proto".to_owned()))
+            Some((
+                CodecFormat::Proto,
+                HeaderValue::from_static("connectrpc.1+proto")
+            ))
         );
         assert_eq!(
             offer(&["connectrpc.1+thrift", "connectrpc.1+proto"]),
-            Some((CodecFormat::Proto, "connectrpc.1+proto".to_owned()))
+            Some((
+                CodecFormat::Proto,
+                HeaderValue::from_static("connectrpc.1+proto")
+            ))
         );
         #[cfg(feature = "json")]
         {
             assert_eq!(
                 offer(&["connectrpc.2+json, ConnectRPC.1+JSON"]),
-                Some((CodecFormat::Json, "ConnectRPC.1+JSON".to_owned()))
+                Some((
+                    CodecFormat::Json,
+                    HeaderValue::from_static("ConnectRPC.1+JSON")
+                ))
             );
             assert_eq!(
                 offer(&["connectrpc.1+json, connectrpc.1+proto"]).map(|(codec, _)| codec),

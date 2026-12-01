@@ -726,34 +726,32 @@ pub(crate) fn end_stream_error_json(err: &ConnectError) -> Bytes {
 
 #[cfg(feature = "websocket")]
 use crate::websocket::server::WebSocketDispatch;
-/// Without the `websocket` feature no request comes from a WebSocket session.
+
+/// Without the `websocket` feature no request comes from a WebSocket
+/// session, so this type has no values.
 #[cfg(not(feature = "websocket"))]
-type WebSocketDispatch = Infallible;
+#[derive(Clone)]
+pub(crate) enum WebSocketDispatch {}
+
+#[cfg(not(feature = "websocket"))]
+impl WebSocketDispatch {
+    fn note(&self, _err: &ConnectError) {
+        match *self {}
+    }
+}
 
 /// The WebSocket session that synthesized this request, if one did. Its
 /// unary methods use streaming framing.
 pub(crate) fn websocket_dispatch(extensions: &http::Extensions) -> Option<WebSocketDispatch> {
-    #[cfg(feature = "websocket")]
-    return extensions.get::<WebSocketDispatch>().cloned();
-    #[cfg(not(feature = "websocket"))]
-    {
-        let _ = extensions;
-        None
-    }
+    extensions.get::<WebSocketDispatch>().cloned()
 }
 
 /// Tell the WebSocket session behind `dispatch`, if any, about an error from
 /// the service or handler; it acts only on one reporting an undecodable
 /// request, which is a protocol error there.
 pub(crate) fn note_error(dispatch: Option<&WebSocketDispatch>, err: &ConnectError) {
-    #[cfg(feature = "websocket")]
     if let Some(dispatch) = dispatch {
         dispatch.note(err);
-    }
-    #[cfg(not(feature = "websocket"))]
-    if let Some(never) = dispatch {
-        let _ = err;
-        match *never {}
     }
 }
 
@@ -1575,8 +1573,8 @@ impl<D: Dispatcher> ConnectRpcService<D> {
     }
 
     #[cfg(all(feature = "websocket", feature = "server"))]
-    pub(crate) fn websocket_config(&self) -> Option<&crate::websocket::WebSocketConfig> {
-        self.websocket.as_deref()
+    pub(crate) fn websocket_enabled(&self) -> bool {
+        self.websocket.is_some()
     }
 
     /// Get the current limits configuration.
@@ -1691,21 +1689,13 @@ where
             && websocket_dispatch(req.extensions()).is_none()
         {
             use crate::websocket::server::{Route, accept, route};
-            let response = match route(config, &req) {
-                Route::Http => None,
-                Route::Respond(response) => Some(*response),
+            match route(config, &req) {
+                Route::Http => {}
+                Route::Respond(response) => return Box::pin(std::future::ready(Ok(*response))),
                 Route::Upgrade(procedure) => {
-                    let config = Arc::clone(config);
-                    return Box::pin(std::future::ready(Ok(accept(
-                        self.clone(),
-                        config,
-                        req,
-                        procedure,
-                    ))));
+                    let response = accept(self.clone(), Arc::clone(config), req, procedure);
+                    return Box::pin(std::future::ready(Ok(response)));
                 }
-            };
-            if let Some(response) = response {
-                return Box::pin(std::future::ready(Ok(response)));
             }
         }
 

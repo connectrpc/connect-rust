@@ -1981,28 +1981,42 @@ impl BoundServer {
 /// The connection settings for serving `service`: a service that speaks
 /// Connect over WebSocket must not invite browsers to use HTTP/2 WebSockets,
 /// which it refuses.
-#[cfg_attr(
-    not(all(feature = "websocket", feature = "server-tls")),
-    allow(unused_variables)
-)]
+#[cfg(feature = "websocket")]
 fn connection_for<D: Dispatcher>(
     service: &ConnectRpcService<D>,
     accept: &AcceptConfig,
     config: ConnectionConfig,
 ) -> ConnectionConfig {
-    #[cfg(feature = "websocket")]
-    if service.websocket_config().is_some() {
-        #[cfg(feature = "server-tls")]
-        if accept.tls.as_deref().is_some_and(refuses_http1) {
-            tracing::warn!(
-                "the TLS configuration's ALPN list leaves out http/1.1, so no client \
-                 can open a Connect-over-WebSocket RPC"
-            );
-        }
-        return config.with_http2_extended_connect(false);
+    if !service.websocket_enabled() {
+        return config;
     }
+    note_http1_refused(accept);
+    config.with_http2_extended_connect(false)
+}
+
+#[cfg(not(feature = "websocket"))]
+fn connection_for<D: Dispatcher>(
+    _service: &ConnectRpcService<D>,
+    _accept: &AcceptConfig,
+    config: ConnectionConfig,
+) -> ConnectionConfig {
     config
 }
+
+/// Say so if `accept`'s TLS configuration leaves no client able to open a
+/// WebSocket.
+#[cfg(all(feature = "websocket", feature = "server-tls"))]
+fn note_http1_refused(accept: &AcceptConfig) {
+    if accept.tls.as_deref().is_some_and(refuses_http1) {
+        tracing::warn!(
+            "the TLS configuration's ALPN list leaves out http/1.1, so no client \
+             can open a Connect-over-WebSocket RPC"
+        );
+    }
+}
+
+#[cfg(all(feature = "websocket", not(feature = "server-tls")))]
+fn note_http1_refused(_accept: &AcceptConfig) {}
 
 /// Whether a TLS configuration negotiates ALPN without offering HTTP/1.1,
 /// the only HTTP version a WebSocket handshake here can use.

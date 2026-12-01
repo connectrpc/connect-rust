@@ -1,4 +1,4 @@
-//! The server half of Connect over WebSocket.
+//! The Connect-over-WebSocket session.
 //!
 //! A handshake is validated and answered with `101` from inside
 //! [`ConnectRpcService::call`]; the session then runs in its own task. It
@@ -34,15 +34,15 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tower::Service;
 
-use super::WebSocketConfig;
-use super::WebSocketRpc;
 use super::wire::{
-    self, Fault, Marker, Outbound, WireError, close_code, decode_metadata, encode_metadata,
+    self, ClientMarker, Fault, Marker, Outbound, WireError, decode_metadata, encode_metadata,
     is_protocol_header, is_reserved_request_key,
 };
+use super::{WebSocketConfig, WebSocketRpc};
 use crate::codec::CodecFormat;
 use crate::dispatcher::Dispatcher;
 use crate::envelope::{EnvelopeAssembler, flags};
@@ -118,7 +118,7 @@ impl SessionTracker {
 
     fn guard(&self) -> SessionGuard {
         self.0.live.fetch_add(1, Ordering::SeqCst);
-        SessionGuard(self.clone())
+        SessionGuard(Arc::clone(&self.0))
     }
 
     /// Resolves once no session is live.
@@ -136,18 +136,12 @@ impl SessionTracker {
 }
 
 /// One live session, counted until dropped.
-struct SessionGuard(SessionTracker);
-
-impl SessionGuard {
-    fn tracker(&self) -> &TrackerInner {
-        &self.0.0
-    }
-}
+struct SessionGuard(Arc<TrackerInner>);
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if self.tracker().live.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.tracker().idle.notify_waiters();
+        if self.0.live.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
         }
     }
 }
@@ -257,7 +251,12 @@ where
     let Some(key) = parts.headers.get(header::SEC_WEBSOCKET_KEY) else {
         return reject(StatusCode::BAD_REQUEST, "missing Sec-WebSocket-Key");
     };
-    let accept_key = derive_accept_key(key.as_bytes());
+    let Ok(accept_key) = HeaderValue::try_from(derive_accept_key(key.as_bytes())) else {
+        return reject(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not derive Sec-WebSocket-Accept",
+        );
+    };
     let Some((codec, token)) = wire::negotiate_subprotocol(&parts.headers) else {
         return reject(
             StatusCode::BAD_REQUEST,
@@ -269,9 +268,6 @@ where
                  this server supports connectrpc.1+proto"
             },
         );
-    };
-    let Ok(token) = HeaderValue::from_str(&token) else {
-        return reject(StatusCode::BAD_REQUEST, "invalid Sec-WebSocket-Protocol");
     };
     if !config.origin_allowed(&parts.headers) {
         return reject(
@@ -328,9 +324,7 @@ where
     let headers = response.headers_mut();
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-    if let Ok(value) = HeaderValue::from_str(&accept_key) {
-        headers.insert(header::SEC_WEBSOCKET_ACCEPT, value);
-    }
+    headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept_key);
     headers.insert(header::SEC_WEBSOCKET_PROTOCOL, token);
     response
 }
@@ -352,9 +346,9 @@ enum End {
     /// The server's `S` went out; close normally.
     Finished,
     /// End the RPC with this error and close code.
-    Fail(ConnectError, u16),
+    Fail(ConnectError, CloseCode),
     /// Close with this code and reason, sending no `S`.
-    Abort(u16, String),
+    Abort(CloseCode, String),
     /// The connection ended before `S`: the client canceled.
     Canceled,
 }
@@ -412,7 +406,7 @@ async fn run_session<D: Dispatcher>(
         read_failed: false,
         max_message_size: limits.max_message_size(),
     };
-    let shutdown = guard.as_ref().map(|guard| guard.tracker().shutdown.clone());
+    let shutdown = guard.as_ref().map(|guard| guard.0.shutdown.clone());
     let procedure = handshake.procedure.clone();
     let driven = AssertUnwindSafe(session.drive(service, handshake, shutdown))
         .catch_unwind()
@@ -426,7 +420,7 @@ async fn run_session<D: Dispatcher>(
         tracing::error!(procedure, "a WebSocket RPC handler panicked: {message}");
         End::Fail(
             ConnectError::internal("internal server error"),
-            close_code::INTERNAL_ERROR,
+            CloseCode::Error,
         )
     });
     session.finish(end).await;
@@ -482,7 +476,7 @@ impl Session {
     ) -> End {
         let (deadline, opening_deadline) = match handshake.deadlines() {
             Ok(deadlines) => deadlines,
-            Err(err) => return End::Fail(err, close_code::NORMAL),
+            Err(err) => return End::Fail(err, CloseCode::Normal),
         };
         let mut deadline_sleep = std::pin::pin!(sleep_until(opening_deadline.or(deadline)));
         let mut opening = opening_deadline.is_some();
@@ -514,19 +508,18 @@ impl Session {
                     } else {
                         "the RPC deadline expired"
                     };
-                    return End::Fail(ConnectError::deadline_exceeded(message), close_code::NORMAL);
+                    return End::Fail(ConnectError::deadline_exceeded(message), CloseCode::Normal);
                 }
                 () = wait_shutdown(shutdown.as_mut()) => {
                     return End::Fail(
                         ConnectError::unavailable("the server is shutting down"),
-                        close_code::GOING_AWAY,
+                        CloseCode::Away,
                     );
                 }
                 message = dispatch.wait_undecodable() => {
                     return WireError::undecodable(message).into();
                 }
-                written = std::future::poll_fn(|cx| self.outbound.poll_write(&mut self.sink, cx)),
-                    if self.outbound.is_busy() =>
+                written = self.outbound.write(&mut self.sink), if self.outbound.is_busy() =>
                 {
                     if written.is_err() {
                         return End::Canceled;
@@ -581,7 +574,7 @@ impl Session {
                         keep_alive.heard();
                     }
                     if keep_alive.silent() {
-                        return End::Abort(close_code::INTERNAL_ERROR, "the client stopped responding".into());
+                        return End::Abort(CloseCode::Error, "the client stopped responding".into());
                     }
                     if !self.outbound.is_busy() {
                         self.outbound.push(Message::Ping(Bytes::new()));
@@ -634,7 +627,7 @@ impl Session {
         inbound: &mut Inbound,
         deadline: Option<Instant>,
     ) -> Result<ResponseFuture, End> {
-        if message.marker != Marker::Metadata {
+        if message.marker != ClientMarker::Metadata {
             return Err(WireError::protocol(
                 "the first message must be a Leading-Metadata ('M') message",
             )
@@ -664,7 +657,7 @@ impl Session {
                     "unexpected HTTP status {} from the service",
                     parts.status
                 )),
-                close_code::INTERNAL_ERROR,
+                CloseCode::Error,
             ));
         }
         let metadata = encode_metadata(&parts.headers, skip_response_header);
@@ -677,7 +670,7 @@ impl Session {
                     "response header {:?} is reserved for the protocol",
                     name.as_str()
                 )),
-                close_code::NORMAL,
+                CloseCode::Normal,
             ));
         }
         out.body = Some(body);
@@ -699,13 +692,12 @@ impl Session {
                         out.leftover = data;
                     }
                 }
-                Some(Err(never)) => match never {},
                 None => {
                     return Err(End::Fail(
                         ConnectError::internal(
                             "the response ended without an end-of-stream message",
                         ),
-                        close_code::INTERNAL_ERROR,
+                        CloseCode::Error,
                     ));
                 }
             }
@@ -734,7 +726,7 @@ impl Session {
             let envelope = out.assembler.feed(&mut out.leftover).map_err(|err| {
                 End::Fail(
                     ConnectError::internal(format!("malformed response from the service: {err}")),
-                    close_code::INTERNAL_ERROR,
+                    CloseCode::Error,
                 )
             })?;
             let Some(envelope) = envelope else {
@@ -743,7 +735,7 @@ impl Session {
             if envelope.is_compressed() {
                 return Err(End::Fail(
                     ConnectError::internal("the service compressed a WebSocket response message"),
-                    close_code::INTERNAL_ERROR,
+                    CloseCode::Error,
                 ));
             }
             if envelope.is_end_stream() {
@@ -757,7 +749,7 @@ impl Session {
                 })
                 .unwrap_or(envelope.data);
                 let message = wire::encode(Marker::ServerEnd, &payload, false)
-                    .map_err(|err| End::Fail(err, close_code::INTERNAL_ERROR))?;
+                    .map_err(|err| End::Fail(err, CloseCode::Error))?;
                 self.outbound.push(message);
                 self.sent_end = true;
                 out.ended = true;
@@ -765,7 +757,7 @@ impl Session {
                 return Ok(());
             }
             let message = wire::encode_body(&envelope.data, self.codec)
-                .map_err(|err| End::Fail(err, close_code::INTERNAL_ERROR))?;
+                .map_err(|err| End::Fail(err, CloseCode::Error))?;
             self.outbound.push(message);
         }
         Ok(())
@@ -798,7 +790,7 @@ impl Session {
         };
         let close = match end {
             End::Canceled => None,
-            End::Finished => Some(wire::close_frame(close_code::NORMAL, "")),
+            End::Finished => Some(wire::close_frame(CloseCode::Normal, "")),
             End::Abort(code, reason) => Some(wire::close_frame(code, &reason)),
             End::Fail(err, code) => {
                 if !self.sent_metadata {
@@ -844,19 +836,19 @@ impl Session {
 /// Take one message after the opening `M`.
 fn receive(inbound: &mut Inbound, message: wire::WireMessage) -> Result<(), End> {
     match message.marker {
-        Marker::Metadata => {
+        ClientMarker::Metadata => {
             Err(WireError::protocol("a second Leading-Metadata ('M') message").into())
         }
         _ if inbound.client_done => {
             Err(WireError::protocol("a message after the Client-End-Stream ('C') message").into())
         }
-        Marker::Body => {
+        ClientMarker::Body => {
             let item = wire::envelope(flags::DATA, &message.payload)
-                .map_err(|err| End::Fail(err, close_code::MESSAGE_TOO_BIG))?;
+                .map_err(|err| End::Fail(err, CloseCode::Size))?;
             inbound.pending = wire::offer(inbound.tx.as_ref(), item);
             Ok(())
         }
-        Marker::ClientEnd => {
+        ClientMarker::End => {
             inbound.client_done = true;
             inbound.client_ended.store(true, Ordering::Release);
             if inbound.pending.is_none() {
@@ -864,7 +856,6 @@ fn receive(inbound: &mut Inbound, message: wire::WireMessage) -> Result<(), End>
             }
             Ok(())
         }
-        Marker::ServerEnd => Err(WireError::protocol("'S' is not valid from a client").into()),
     }
 }
 
@@ -1002,12 +993,7 @@ impl KeepAlive {
     }
 
     async fn tick(&mut self) {
-        match &mut self.ticker {
-            Some(ticker) => {
-                ticker.tick().await;
-            }
-            None => std::future::pending().await,
-        }
+        or_pending(self.ticker.as_mut().map(tokio::time::Interval::tick)).await;
     }
 }
 
@@ -1039,16 +1025,12 @@ fn refused_keys_message(refused: &[&str]) -> String {
 /// Handshake headers that describe the connection, not the RPC (§7.1). The
 /// `content-` ones would describe a handshake body, and the RPC has its own.
 fn is_connection_header(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "upgrade"
-            | "content-type"
-            | "content-encoding"
-            | "content-length"
-            | "transfer-encoding"
-    ) || name.starts_with("sec-websocket-")
-        || name.starts_with("connect-")
+    is_protocol_header(name)
+        || matches!(
+            name,
+            "connection" | "upgrade" | "content-length" | "transfer-encoding"
+        )
+        || name.starts_with("sec-websocket-")
 }
 
 /// The first response header under a `connect-` name that the handler set,
@@ -1077,38 +1059,30 @@ fn skip_response_header(name: &HeaderName) -> bool {
         )
 }
 
-async fn sleep_until(deadline: Option<Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
+/// `future`'s output, or never if there is no future.
+async fn or_pending<F: Future>(future: Option<F>) -> F::Output {
+    match future {
+        Some(future) => future.await,
         None => std::future::pending().await,
     }
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    or_pending(deadline.map(tokio::time::sleep_until)).await;
 }
 
 /// Resolves when the server begins shutting down, or has gone away.
 async fn wait_shutdown(shutdown: Option<&mut watch::Receiver<bool>>) {
-    match shutdown {
-        Some(shutdown) => {
-            let _ = shutdown.wait_for(|fired| *fired).await;
-        }
-        None => std::future::pending().await,
-    }
+    let _ = or_pending(shutdown.map(|shutdown| shutdown.wait_for(|fired| *fired))).await;
 }
 
 async fn next_response(response: &mut Option<ResponseFuture>) -> Response<ConnectRpcBody> {
-    match response {
-        Some(future) => match future.await {
-            Ok(response) => response,
-            Err(never) => match never {},
-        },
-        None => std::future::pending().await,
-    }
+    let Ok(response) = or_pending(response.as_mut()).await;
+    response
 }
 
 async fn next_frame(body: &mut Option<ConnectRpcBody>) -> Option<Result<Frame<Bytes>, Infallible>> {
-    match body {
-        Some(body) => body.frame().await,
-        None => std::future::pending().await,
-    }
+    or_pending(body.as_mut().map(BodyExt::frame)).await
 }
 
 /// The request stream ended because the connection did.
