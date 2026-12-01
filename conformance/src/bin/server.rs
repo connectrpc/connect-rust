@@ -1102,7 +1102,7 @@ async fn main() -> Result<()> {
     // Serve requests using our custom hyper-based server
     let mut connect_service = ConnectRpcService::new(router).with_limits(limits);
     if protocol == Protocol::PROTOCOL_CONNECT_WEBSOCKET {
-        connect_service = connect_service.with_websocket(
+        connect_service = connect_service.with_websocket_config(
             WebSocketConfig::new().with_allowed_headers(request.websocket_allowed_headers),
         );
     }

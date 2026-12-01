@@ -1,25 +1,29 @@
 //! Connect over WebSocket.
 //!
 //! This module serves the Connect protocol over a WebSocket connection
-//! (RFC 6455), one RPC per connection. Its main use is full-duplex
-//! streaming from browsers, whose `fetch` cannot stream a request body, and
-//! long-lived streams that pass through proxies which buffer HTTP bodies.
-//! Only the server side is provided; there is no WebSocket client
+//! (RFC 6455), one RPC per connection. It exists for client- and
+//! bidi-streaming from browsers, whose `fetch` cannot stream a request
+//! body. Only the server side is provided; there is no WebSocket client
 //! transport.
 //!
 //! # Server
 //!
-//! Turn it on per service with
-//! [`ConnectRpcService::with_websocket`](crate::ConnectRpcService::with_websocket)
-//! (or `Server::with_websocket` with the `server` feature). Every
-//! registered procedure then accepts both Connect over HTTP and Connect over
-//! WebSocket at the same path, told apart by the upgrade headers:
+//! With this feature, every [`ConnectRpcService`](crate::ConnectRpcService)
+//! (and so every `Server`) serves Connect over WebSocket on its client- and
+//! bidi-streaming procedures, at the same path as Connect over HTTP, told
+//! apart by the upgrade headers. A handshake for a unary or
+//! server-streaming procedure is refused with `400`; call those over HTTP.
+//! Change the settings with
+//! [`ConnectRpcService::with_websocket_config`](crate::ConnectRpcService::with_websocket_config),
+//! or turn WebSocket off with
+//! [`ConnectRpcService::without_websocket`](crate::ConnectRpcService::without_websocket)
+//! (`Server` has both too):
 //!
 //! ```rust,ignore
 //! use connectrpc::{ConnectRpcService, websocket::WebSocketConfig};
 //!
 //! let service = ConnectRpcService::new(router)
-//!     .with_websocket(WebSocketConfig::new());
+//!     .with_websocket_config(WebSocketConfig::new().with_allowed_origins(["https://app.example"]));
 //! ```
 //!
 //! The upgrade needs an HTTP/1.1 connection whose server supports hyper
@@ -83,10 +87,11 @@
 //!   direction, and no message-level compression exists in this binding.
 //! - WebSocket over HTTP/2 (RFC 8441 extended CONNECT) is refused; the
 //!   handshake must be HTTP/1.1.
+//! - Unary and server-streaming procedures: their handshakes get `400`.
 //! - Without the `json` feature only `connectrpc.1+proto` is served; a
 //!   handshake that offers only `connectrpc.1+json` gets `400`.
-//! - A WebSocket client transport. In a browser, use the browser's own
-//!   `WebSocket` through a JavaScript Connect client.
+//! - A WebSocket client transport. Call a client- or bidi-streaming procedure from a
+//!   browser with its own `WebSocket` through a JavaScript Connect client.
 //!
 //! [`Interceptor`]: crate::Interceptor
 
@@ -189,7 +194,7 @@ impl WebSocketConfig {
     /// upgrades by URL alone.
     ///
     /// With a prefix, `/{prefix}/{service}/{method}` accepts only upgrades
-    /// (anything else gets `426 Upgrade Required`), and the bare procedure
+    /// (anything else gets `404`), and the bare procedure
     /// paths accept only plain HTTP (an upgrade there gets `400`). WebSocket
     /// clients include the prefix in their base URL, such as
     /// `https://host/ws`. Leading and trailing `/` are ignored, so `"ws"`,
@@ -256,9 +261,10 @@ impl WebSocketConfig {
     /// header of the same name. Replaces any previous list.
     ///
     /// Each entry is one exact name, compared ignoring ASCII case; there are
-    /// no patterns. An entry that is not a valid header name is dropped.
-    /// Listing a name the Fetch standard forbids or the protocol controls
-    /// has no effect; those are always reserved.
+    /// no patterns. An entry that is not a valid header name is dropped,
+    /// and listing a name the Fetch standard forbids or the protocol
+    /// controls has no effect, since those are always reserved; both log a
+    /// warning.
     ///
     /// Any client can set a name on the list, so do not list a header that
     /// your infrastructure sets to convey identity, such as the user header
@@ -277,7 +283,23 @@ impl WebSocketConfig {
         // `HeaderName` is lower-case, as a key in the message must be.
         self.allowed_headers = names
             .into_iter()
-            .filter_map(|name| name.try_into().ok())
+            .filter_map(|name| {
+                let name = name.try_into().ok();
+                match &name {
+                    None => tracing::warn!(
+                        "WebSocketConfig::with_allowed_headers dropped an entry that \
+                         is not a valid header name"
+                    ),
+                    Some(name) if wire::is_reserved_request_key(name.as_str()) => {
+                        tracing::warn!(
+                            "WebSocketConfig::with_allowed_headers: {name} is reserved, \
+                             so a client can never set it"
+                        );
+                    }
+                    Some(_) => {}
+                }
+                name
+            })
             .collect();
         self
     }

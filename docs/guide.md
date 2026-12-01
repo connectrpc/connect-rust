@@ -81,7 +81,7 @@ The runtime is feature-gated so you only pay for what you use:
 | `server-tls` | no | TLS for the built-in server |
 | `tls` | no | Convenience alias for both `server-tls` + `client-tls` |
 | `axum` | no | Axum integration (`Router::into_axum_service`, `Router::into_axum_router`) |
-| `websocket` | no | Serve Connect over WebSocket: `ConnectRpcService::with_websocket` — see [Connect over WebSocket](#connect-over-websocket) |
+| `websocket` | no | Serve Connect over WebSocket on client- and bidi-streaming procedures; once enabled, every service serves it unless built `without_websocket` — see [Connect over WebSocket](#connect-over-websocket) |
 
 Common combinations:
 
@@ -1751,21 +1751,22 @@ per connection and an ACL keyed on it.
 
 ## Connect over WebSocket
 
-The `websocket` feature serves the Connect protocol over a WebSocket connection, one RPC per connection. It gives browsers full-duplex bidi streaming, which `fetch` cannot do, and keeps long-lived streams working through proxies that buffer HTTP bodies. It is server-only: connectrpc has no WebSocket client transport.
+The `websocket` feature serves the Connect protocol over a WebSocket connection, one RPC per connection. It gives browsers client streaming and full-duplex bidi streaming, which `fetch` cannot do. It is server-only: connectrpc has no WebSocket client transport.
 
-On the server, turn it on for a service. Every registered procedure then answers both Connect over HTTP and Connect over WebSocket at the same path; the upgrade headers tell them apart:
+With the feature enabled, every service serves Connect over WebSocket on its client- and bidi-streaming procedures, with no configuration. Cargo unifies features across a build, so this holds even when another crate in your dependency graph is the one that enables it. Those procedures answer both Connect over HTTP and Connect over WebSocket at the same path; the upgrade headers tell them apart. Unary and server-streaming procedures are HTTP only: a WebSocket handshake for one gets `400`. To change the settings, pass a `WebSocketConfig`; to turn WebSocket off, call `without_websocket`:
 
 ```rust,ignore
 use connectrpc::websocket::WebSocketConfig;
 
-let service = ConnectRpcService::new(router).with_websocket(
+let service = ConnectRpcService::new(router).with_websocket_config(
     // The request headers that clients may send. None by default.
     WebSocketConfig::new().with_allowed_headers(["authorization"]),
 );
-// or: Server::new(router).with_websocket(...)
+// or: Server::new(router).with_websocket_config(...)
+// or, to serve HTTP only: ConnectRpcService::new(router).without_websocket()
 ```
 
-The handshake is an HTTP/1.1 upgrade, so the host must support hyper upgrades on HTTP/1.1 connections. The built-in `Server`, `server::serve_connection` and `axum::serve` all do. In your own accept loop, serve connections with hyper-util's `serve_connection_with_upgrades`, or `.with_upgrades()` on hyper's HTTP/1 connection; without it the handshake fails with a `500`. An h2c-only listener cannot accept a handshake. WebSocket over HTTP/2 (RFC 8441) is refused, so the built-in `Server` stops advertising it for a service with WebSocket enabled, and browsers on a TLS connection fall back to HTTP/1.1. With `connectrpc::axum::serve` or your own accept loop, do the same with `ConnectionConfig::with_http2_extended_connect(false)`.
+The handshake is an HTTP/1.1 upgrade, so the host must support hyper upgrades on HTTP/1.1 connections. The built-in `Server`, `server::serve_connection` and `axum::serve` all do. In your own accept loop, serve connections with hyper-util's `serve_connection_with_upgrades`, or `.with_upgrades()` on hyper's HTTP/1 connection; without it the handshake fails with a `500`. An h2c-only listener cannot accept a handshake. WebSocket over HTTP/2 (RFC 8441) is refused, so the built-in `Server` stops advertising it unless the service was built `without_websocket`, and browsers on a TLS connection fall back to HTTP/1.1. With `connectrpc::axum::serve` or your own accept loop, do the same with `ConnectionConfig::with_http2_extended_connect(false)`.
 
 An RPC over WebSocket runs through the same interceptors, `Limits` and `DeadlinePolicy` as one over HTTP. Handlers can tell the transports apart with the `WebSocketRpc` request extension:
 
@@ -1783,7 +1784,7 @@ Things that differ from HTTP:
 - **Graceful shutdown.** The built-in `Server` ends open WebSocket RPCs with `unavailable` when it shuts down, and waits for them to close.
 - **Keep-alive.** The server pings every 30 seconds (`with_keep_alive`) and closes a connection that has been silent for `with_keep_alive_timeout`.
 - **No compression.** `permessage-deflate` is not negotiated and there is no message-level compression.
-- **Path prefix.** Some load balancers need WebSocket traffic on its own URL space. `with_path_prefix("ws")` serves WebSocket only under `/ws/{service}/{method}` and plain HTTP only at the bare paths. WebSocket clients put the prefix in their base URL (`http://host/ws`).
+- **Path prefix.** Some load balancers need WebSocket traffic on its own URL space. `with_path_prefix("ws")` serves WebSocket only under `/ws/{service}/{method}` and plain HTTP only at the bare paths; a plain HTTP request under the prefix gets `404`. WebSocket clients put the prefix in their base URL (`http://host/ws`).
 
 ## Health checking
 

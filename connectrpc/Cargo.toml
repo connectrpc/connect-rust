@@ -166,7 +166,9 @@ client-tls = [
 # Convenience meta-feature: enable both server and client TLS
 tls = ["server-tls", "client-tls"]
 
-# Connect over WebSocket, on the server. The upgrade comes from whatever
+# Connect over WebSocket, served on client- and bidi-streaming procedures. Once
+# enabled, by this crate or any other in the build, every service serves it
+# unless built with `without_websocket()`. The upgrade comes from whatever
 # hyper-based server hosts the service. There is no WebSocket client
 # transport.
 websocket = [

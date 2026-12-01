@@ -36,40 +36,47 @@ fn router(hang_dropped: Flag) -> Router {
     let flood_dropped = Arc::clone(&hang_dropped);
     let mirror_dropped = Arc::clone(&hang_dropped);
     Router::new()
-        .route(
+        .route_client_stream(
             SVC,
             "Echo",
-            handler_fn(|ctx: RequestContext, req: StringValue| async move {
-                if req.value == "fail" {
-                    return Err(ConnectError::not_found("no such thing")
-                        .with_trailers(trailer("x-why", "missing")));
-                }
-                if req.value == "connect-header" {
-                    return Ok(Response::new(req)
-                        .with_header("x-ok", "1")
-                        .with_header("connect-custom", "1"));
-                }
-                if req.value == "connect-trailer" {
-                    return Ok(Response::new(req)
-                        .with_trailer("x-ok", "1")
-                        .with_trailer("connect-custom", "1"));
-                }
-                let via = if ctx.extensions().get::<WebSocketRpc>().is_some() {
-                    "ws"
-                } else {
-                    "http"
-                };
-                let tenant = ctx
-                    .header("acme-tenant")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_owned();
-                Ok(
-                    Response::new(StringValue::from(format!("{via}:{tenant}:{}", req.value)))
-                        .with_header("x-head", "h")
-                        .with_trailer("x-tail", "t"),
-                )
-            }),
+            client_streaming_handler_fn(
+                |ctx: RequestContext, mut requests: crate::ServiceStream<StringValue>| async move {
+                    // Answers the first request and drops the rest of the stream.
+                    let req = requests
+                        .next()
+                        .await
+                        .ok_or_else(|| ConnectError::invalid_argument("no request"))??;
+                    if req.value == "fail" {
+                        return Err(ConnectError::not_found("no such thing")
+                            .with_trailers(trailer("x-why", "missing")));
+                    }
+                    if req.value == "connect-header" {
+                        return Ok(Response::new(req)
+                            .with_header("x-ok", "1")
+                            .with_header("connect-custom", "1"));
+                    }
+                    if req.value == "connect-trailer" {
+                        return Ok(Response::new(req)
+                            .with_trailer("x-ok", "1")
+                            .with_trailer("connect-custom", "1"));
+                    }
+                    let via = if ctx.extensions().get::<WebSocketRpc>().is_some() {
+                        "ws"
+                    } else {
+                        "http"
+                    };
+                    let tenant = ctx
+                        .header("acme-tenant")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    Ok(
+                        Response::new(StringValue::from(format!("{via}:{tenant}:{}", req.value)))
+                            .with_header("x-head", "h")
+                            .with_trailer("x-tail", "t"),
+                    )
+                },
+            ),
         )
         .route_server_stream(
             SVC,
@@ -160,29 +167,33 @@ fn router(hang_dropped: Flag) -> Router {
                 },
             ),
         )
-        .route_server_stream(
+        .route_bidi_stream(
             SVC,
             "Flood",
-            streaming_handler_fn(move |_ctx: RequestContext, _req: StringValue| {
-                let guard = DropFlag(Arc::clone(&flood_dropped));
-                async move {
-                    let big = "z".repeat(256 * 1024);
-                    Response::stream_ok(futures::stream::repeat_with(move || {
-                        let _ = &guard;
-                        Ok(StringValue::from(big.as_str()))
-                    }))
-                }
-            }),
+            bidi_streaming_handler_fn(
+                move |_ctx: RequestContext, _requests: crate::ServiceStream<StringValue>| {
+                    let guard = DropFlag(Arc::clone(&flood_dropped));
+                    async move {
+                        let big = "z".repeat(256 * 1024);
+                        Response::stream_ok(futures::stream::repeat_with(move || {
+                            let _ = &guard;
+                            Ok(StringValue::from(big.as_str()))
+                        }))
+                    }
+                },
+            ),
         )
-        .route(
+        .route_client_stream(
             SVC,
             "Panic",
-            handler_fn(|_ctx: RequestContext, _req: StringValue| async move {
-                if true {
-                    panic!("handler panic in a test");
-                }
-                Response::ok(StringValue::default())
-            }),
+            client_streaming_handler_fn(
+                |_ctx: RequestContext, _requests: crate::ServiceStream<StringValue>| async move {
+                    if true {
+                        panic!("handler panic in a test");
+                    }
+                    Response::ok(StringValue::default())
+                },
+            ),
         )
         .route_client_stream(
             SVC,
@@ -236,25 +247,63 @@ fn trailer(name: &'static str, value: &'static str) -> http::HeaderMap {
 
 async fn serve(config: WebSocketConfig) -> (SocketAddr, Flag) {
     let hang_dropped = Flag::default();
-    let service = ConnectRpcService::new(router(Arc::clone(&hang_dropped))).with_websocket(config);
+    let service =
+        ConnectRpcService::new(router(Arc::clone(&hang_dropped))).with_websocket_config(config);
     let bound = crate::Server::bind("127.0.0.1:0").await.unwrap();
     let addr = bound.local_addr().unwrap();
     tokio::spawn(bound.serve_with_service(service));
     (addr, hang_dropped)
 }
 
-async fn raw_http_status(addr: SocketAddr, path: &str) -> u16 {
+/// A response read off a raw connection.
+struct RawResponse {
+    status: u16,
+    /// The status line and headers, lower-cased.
+    head: String,
+    body: Vec<u8>,
+}
+
+/// Send `method` to `path` with `headers` (each a `name: value` line) and
+/// an empty body, and read the whole response.
+async fn raw_request(addr: SocketAddr, method: &str, path: &str, headers: &[&str]) -> RawResponse {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/proto\r\n\
-         Content-Length: 0\r\nConnection: close\r\n\r\n"
-    );
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
+    for header in headers {
+        request.push_str(header);
+        request.push_str("\r\n");
+    }
+    request.push_str("Content-Length: 0\r\n\r\n");
     tcp.write_all(request.as_bytes()).await.unwrap();
     let mut response = Vec::new();
     tcp.read_to_end(&mut response).await.unwrap();
-    let line = String::from_utf8_lossy(&response);
-    line.split(' ').nth(1).unwrap().parse().unwrap()
+    let head_end = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a complete response head");
+    let head = String::from_utf8_lossy(&response[..head_end]).to_ascii_lowercase();
+    let status = head
+        .split(' ')
+        .nth(1)
+        .expect("a status line")
+        .parse()
+        .expect("a numeric status");
+    RawResponse {
+        status,
+        head,
+        body: response[head_end + 4..].to_vec(),
+    }
+}
+
+/// POST an empty Connect unary request to `path`.
+async fn raw_http(addr: SocketAddr, path: &str) -> RawResponse {
+    raw_request(
+        addr,
+        "POST",
+        path,
+        &["Content-Type: application/proto", "Connection: close"],
+    )
+    .await
 }
 
 type Raw = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
@@ -489,7 +538,7 @@ async fn a_connect_response_key_fails_the_rpc() {
 
 #[tokio::test]
 async fn an_undecodable_request_is_a_protocol_error() {
-    for method in ["Echo", "Count", "Join", "Chat"] {
+    for method in ["Echo", "Join", "Chat"] {
         expect_fault_at(
             method,
             "connectrpc.1+json",
@@ -567,7 +616,7 @@ impl crate::Interceptor for Inspect {
 async fn an_interceptor_decode_failure_cannot_be_swallowed() {
     let service = ConnectRpcService::new(router(Flag::default()))
         .with_interceptor(Inspect)
-        .with_websocket(WebSocketConfig::new().with_keep_alive(None));
+        .with_websocket_config(WebSocketConfig::new().with_keep_alive(None));
     let bound = crate::Server::bind("127.0.0.1:0").await.unwrap();
     let addr = bound.local_addr().unwrap();
     tokio::spawn(bound.serve_with_service(service));
@@ -614,7 +663,7 @@ async fn oversized_message_is_resource_exhausted() {
     let hang = Flag::default();
     let service = ConnectRpcService::new(router(hang))
         .with_limits(crate::Limits::default().with_max_message_size(16))
-        .with_websocket(WebSocketConfig::new());
+        .with_websocket_config(WebSocketConfig::new());
     let bound = crate::Server::bind("127.0.0.1:0").await.unwrap();
     let addr = bound.local_addr().unwrap();
     tokio::spawn(bound.serve_with_service(service));
@@ -641,7 +690,7 @@ async fn oversized_message_is_resource_exhausted() {
 async fn a_far_oversized_message_still_gets_its_close() {
     let service = ConnectRpcService::new(router(Flag::default()))
         .with_limits(crate::Limits::default().with_max_message_size(16))
-        .with_websocket(WebSocketConfig::new());
+        .with_websocket_config(WebSocketConfig::new());
     let bound = crate::Server::bind("127.0.0.1:0").await.unwrap();
     let addr = bound.local_addr().unwrap();
     tokio::spawn(bound.serve_with_service(service));
@@ -858,6 +907,96 @@ async fn handshake_failures_are_http_statuses() {
     );
 }
 
+/// Only procedures that take a stream of requests are served over
+/// WebSocket; the rest refuse the handshake.
+#[tokio::test]
+async fn unary_and_server_streaming_procedures_refuse_the_handshake() {
+    let (addr, _) = serve(WebSocketConfig::new()).await;
+    for (method, kind) in [("Keep", "unary"), ("Count", "server-streaming")] {
+        let err = raw_connect(addr, &format!("/{SVC}/{method}"), "connectrpc.1+json", None)
+            .await
+            .unwrap_err();
+        let WsError::Http(response) = err else {
+            panic!("expected an HTTP rejection, got {err}");
+        };
+        assert_eq!(response.status(), 400);
+        let body = String::from_utf8(response.into_body().unwrap_or_default()).unwrap();
+        assert!(
+            body.contains(&format!("/{SVC}/{method} is {kind}")),
+            "{body}"
+        );
+        assert!(body.contains("call it over HTTP"), "{body}");
+    }
+    // A page the origin policy refuses learns nothing about the procedure,
+    // not even whether it exists.
+    for method in ["Keep", "Nope"] {
+        let err = raw_connect(
+            addr,
+            &format!("/{SVC}/{method}"),
+            "connectrpc.1+json",
+            Some("https://evil.example"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, WsError::Http(r) if r.status() == 403),
+            "{method}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn websocket_is_served_without_being_configured() {
+    let bound = crate::Server::bind("127.0.0.1:0").await.unwrap();
+    let addr = bound.local_addr().unwrap();
+    tokio::spawn(bound.serve(router(Flag::default())));
+    let mut ws = raw_connect(addr, "/test.v1.EchoService/Chat", "connectrpc.1+json", None)
+        .await
+        .unwrap();
+    for message in [text("M[]"), text(r#"B"hi""#), text("C")] {
+        ws.send(message).await.unwrap();
+    }
+    let (received, code) = read_all(&mut ws).await;
+    assert_eq!(received[1], text(r#"B"echo:hi""#));
+    assert_eq!(code, Some(1000));
+}
+
+#[tokio::test]
+async fn without_websocket_a_handshake_is_plain_http() {
+    let service = ConnectRpcService::new(router(Flag::default())).without_websocket();
+    let bound = crate::Server::bind("127.0.0.1:0").await.unwrap();
+    let addr = bound.local_addr().unwrap();
+    tokio::spawn(bound.serve_with_service(service));
+    let err = raw_connect(addr, "/test.v1.EchoService/Chat", "connectrpc.1+json", None)
+        .await
+        .unwrap_err();
+    let WsError::Http(response) = err else {
+        panic!("expected an HTTP response, got {err}");
+    };
+    // Connect over HTTP refuses a GET to a streaming procedure.
+    assert_eq!(response.status(), 405);
+    assert!(!response.headers().contains_key("sec-websocket-accept"));
+}
+
+#[tokio::test]
+async fn with_websocket_config_turns_websocket_back_on() {
+    let service = ConnectRpcService::new(router(Flag::default()))
+        .without_websocket()
+        .with_websocket_config(WebSocketConfig::new());
+    let bound = crate::Server::bind("127.0.0.1:0").await.unwrap();
+    let addr = bound.local_addr().unwrap();
+    tokio::spawn(bound.serve_with_service(service));
+    let mut ws = raw_connect(addr, "/test.v1.EchoService/Chat", "connectrpc.1+json", None)
+        .await
+        .unwrap();
+    for message in [text("M[]"), text(r#"B"hi""#), text("C")] {
+        ws.send(message).await.unwrap();
+    }
+    let (received, code) = read_all(&mut ws).await;
+    assert_eq!(received[1], text(r#"B"echo:hi""#));
+    assert_eq!(code, Some(1000));
+}
+
 #[tokio::test]
 async fn the_first_supported_token_is_echoed() {
     let (addr, _) = serve(WebSocketConfig::new()).await;
@@ -956,14 +1095,9 @@ async fn keep_alive_hangs_up_on_a_client_that_sends_but_never_reads() {
 
 #[tokio::test]
 async fn handler_dropping_its_request_stream_does_not_stall_the_session() {
-    // The unary collector gives up past 64 bytes and drops the request
-    // stream while the client is still sending.
-    let service = ConnectRpcService::new(router(Flag::default()))
-        .with_limits(crate::Limits::default().with_max_request_body_size(64))
-        .with_websocket(WebSocketConfig::new());
-    let bound = crate::Server::bind("127.0.0.1:0").await.unwrap();
-    let addr = bound.local_addr().unwrap();
-    tokio::spawn(bound.serve_with_service(service));
+    // `Echo` answers the first request and drops the stream while the
+    // client is still sending.
+    let (addr, _) = serve(WebSocketConfig::new()).await;
     let mut ws = raw_connect(addr, "/test.v1.EchoService/Echo", "connectrpc.1+json", None)
         .await
         .unwrap();
@@ -977,9 +1111,10 @@ async fn handler_dropping_its_request_stream_does_not_stall_the_session() {
             break;
         }
     }
-    let (received, _) = read_all(&mut ws).await;
+    let (received, code) = read_all(&mut ws).await;
     let s = end_stream(received.last().expect("an S message"));
-    assert_eq!(s["error"]["code"], "resource_exhausted", "{s}");
+    assert!(s.get("error").is_none(), "{s}");
+    assert_eq!(code, Some(1000));
 }
 
 #[tokio::test]
@@ -1002,7 +1137,7 @@ async fn opening_timeout_bounds_a_silent_client() {
 async fn graceful_shutdown_ends_open_sessions() {
     let hang_dropped = Flag::default();
     let service = ConnectRpcService::new(router(Arc::clone(&hang_dropped)))
-        .with_websocket(WebSocketConfig::new());
+        .with_websocket_config(WebSocketConfig::new());
     let bound = crate::Server::bind("127.0.0.1:0").await.unwrap();
     let addr = bound.local_addr().unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1052,9 +1187,60 @@ async fn path_prefix_routes_by_url() {
         .await
         .unwrap_err();
     assert!(matches!(err, WsError::Http(r) if r.status() == 400));
+    // The prefix does not make a unary procedure eligible.
+    let err = raw_connect(
+        addr,
+        "/ws/test.v1.EchoService/Keep",
+        "connectrpc.1+json",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, WsError::Http(r) if r.status() == 400));
+    for path in [
+        "/ws/test.v1.EchoService/Echo",
+        "/ws/test.v1.EchoService/Keep",
+        "/ws/test.v1.EchoService/Nope",
+    ] {
+        let response = raw_http(addr, path).await;
+        assert_eq!(response.status, 404, "{path}");
+        assert!(
+            response.head.contains("content-length: 0"),
+            "{path}: {}",
+            response.head
+        );
+        assert!(response.body.is_empty(), "{path}: {:?}", response.body);
+    }
+    // Outside the prefix, plain HTTP reaches the procedures as before; the
+    // prefix alone, with no procedure under it, is not one of its paths.
     assert_eq!(
-        raw_http_status(addr, "/ws/test.v1.EchoService/Echo").await,
-        426
+        raw_http(addr, "/test.v1.EchoService/Keep").await.status,
+        200
+    );
+    assert_eq!(raw_http(addr, "/ws").await.status, 404);
+}
+
+#[tokio::test]
+async fn a_handshake_must_be_a_get() {
+    let (addr, _) = serve(WebSocketConfig::new()).await;
+    let response = raw_request(
+        addr,
+        "POST",
+        "/test.v1.EchoService/Chat",
+        &[
+            "Connection: Upgrade, close",
+            "Upgrade: websocket",
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Protocol: connectrpc.1+json",
+        ],
+    )
+    .await;
+    assert_eq!(response.status, 400);
+    assert!(
+        !response.head.contains("sec-websocket-accept"),
+        "{}",
+        response.head
     );
 }
 
@@ -1107,8 +1293,8 @@ async fn a_client_that_stops_reading_still_meets_its_deadline() {
 #[tokio::test]
 async fn shutdown_ignores_extensions_a_handler_keeps() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let service =
-        ConnectRpcService::new(router(Flag::default())).with_websocket(WebSocketConfig::new());
+    let service = ConnectRpcService::new(router(Flag::default()))
+        .with_websocket_config(WebSocketConfig::new());
     let bound = crate::Server::bind("127.0.0.1:0").await.unwrap();
     let addr = bound.local_addr().unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

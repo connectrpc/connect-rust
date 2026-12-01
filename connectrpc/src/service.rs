@@ -740,8 +740,7 @@ impl WebSocketDispatch {
     }
 }
 
-/// The WebSocket session that synthesized this request, if one did. Its
-/// unary methods use streaming framing.
+/// The WebSocket session that synthesized this request, if one did.
 pub(crate) fn websocket_dispatch(extensions: &http::Extensions) -> Option<WebSocketDispatch> {
     extensions.get::<WebSocketDispatch>().cloned()
 }
@@ -1456,7 +1455,7 @@ impl<D: Dispatcher> ConnectRpcService<D> {
             deadline_policy: DeadlinePolicy::new(),
             interceptors: InterceptorChain::default(),
             #[cfg(feature = "websocket")]
-            websocket: None,
+            websocket: Some(Arc::new(crate::websocket::WebSocketConfig::new())),
         }
     }
 
@@ -1557,19 +1556,38 @@ impl<D: Dispatcher> ConnectRpcService<D> {
         self
     }
 
-    /// Accept Connect over WebSocket on every registered procedure, in
-    /// addition to Connect, gRPC and gRPC-Web over HTTP.
+    /// Change the Connect-over-WebSocket settings, which are on by default,
+    /// from the default [`WebSocketConfig`](crate::websocket::WebSocketConfig).
     ///
-    /// A request carrying `Connection: Upgrade` and `Upgrade: websocket` is
-    /// a WebSocket handshake; anything else is served as before. See the
-    /// [`websocket`](crate::websocket) module for the protocol, the
-    /// server requirements, and where authentication belongs.
+    /// With the `websocket` feature, every client- and bidi-streaming
+    /// procedure accepts Connect over WebSocket as well as HTTP, with no call
+    /// needed. Cargo features are unified across a build, so a dependency
+    /// that enables the feature turns it on for every service; opt a service
+    /// out with [`without_websocket`](Self::without_websocket). This call
+    /// also turns WebSocket back on after `without_websocket`. See the
+    /// [`websocket`](crate::websocket) module for the protocol, the server
+    /// requirements, and where authentication belongs.
     #[cfg(feature = "websocket")]
     #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
     #[must_use]
-    pub fn with_websocket(mut self, config: crate::websocket::WebSocketConfig) -> Self {
+    pub fn with_websocket_config(mut self, config: crate::websocket::WebSocketConfig) -> Self {
         self.websocket = Some(Arc::new(config));
         self
+    }
+
+    /// Stop serving Connect over WebSocket. A WebSocket handshake is then
+    /// served like any other HTTP request, and fails as one.
+    ///
+    /// This exists without the `websocket` feature, where it does nothing,
+    /// so a crate can opt out whether or not another crate in the build
+    /// turns the feature on.
+    #[must_use]
+    pub fn without_websocket(self) -> Self {
+        Self {
+            #[cfg(feature = "websocket")]
+            websocket: None,
+            ..self
+        }
     }
 
     #[cfg(all(feature = "websocket", feature = "server"))]
@@ -2589,8 +2607,6 @@ where
     // from there into the handler context), the body is read or streamed below.
     let (parts, body) = req.into_parts();
     let extensions = parts.extensions;
-    let websocket = websocket_dispatch(&extensions);
-    let via_websocket = websocket.is_some();
     let mut metadata = RequestMetadata::from_headers(parts.headers, protocol);
     metadata.timeout = deadline_policy.moderate(metadata.timeout, path);
 
@@ -2684,8 +2700,6 @@ where
         Some(MethodKind::Unary) => match protocol {
             // gRPC sends unary RPCs with streaming framing, so fall through.
             Protocol::Grpc | Protocol::GrpcWeb => StreamingDispatchKind::Unary,
-            // So does Connect over WebSocket, which has no unary framing.
-            Protocol::Connect if via_websocket => StreamingDispatchKind::Unary,
             Protocol::Connect => {
                 let err =
                     ConnectError::invalid_argument("streaming content type used for unary method");
@@ -2783,10 +2797,7 @@ where
             );
             match with_request_deadline(deadline, fut).await {
                 Ok(result) => result,
-                Err(e) => {
-                    note_error(websocket.as_ref(), &e);
-                    return streaming_error_response(&e, protocol, codec_format);
-                }
+                Err(e) => return streaming_error_response(&e, protocol, codec_format),
             }
         }
         StreamingDispatchKind::Unary => {
@@ -2804,10 +2815,7 @@ where
                 Ok(r) => r.map_body(|body| -> crate::EncodedStream {
                     Box::pin(futures::stream::once(async move { Ok(body) }))
                 }),
-                Err(e) => {
-                    note_error(websocket.as_ref(), &e);
-                    return streaming_error_response(&e, protocol, codec_format);
-                }
+                Err(e) => return streaming_error_response(&e, protocol, codec_format),
             }
         }
     };
@@ -2838,8 +2846,7 @@ where
     // stream starts; the wrapper arms a `tokio::time::sleep` from this so
     // the deadline does not shift relative to request arrival.
     let remaining = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
-    let resp_body = deadline_policy
-        .enforce_on_response_stream(watch_ending_error(resp.body, websocket), remaining);
+    let resp_body = deadline_policy.enforce_on_response_stream(resp.body, remaining);
     let body = StreamingResponseBody::new(
         resp_body,
         resp.trailers,

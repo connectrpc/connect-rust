@@ -1,9 +1,9 @@
 # Server conformance test configuration for Connect over WebSocket
 #
-# Connect over WebSocket is opt-in and needs HTTP/1.1, since the handshake is
-# an HTTP/1.1 upgrade. It is tested only with identity compression, because
-# WebSocket compresses at its own layer, and it carries every stream type,
-# full-duplex bidi included.
+# Connect over WebSocket needs HTTP/1.1, since the handshake is an HTTP/1.1
+# upgrade. It is tested only with identity compression, because WebSocket
+# compresses at its own layer. The server serves it only on client- and
+# bidi-streaming procedures, so only those stream types are listed.
 
 features:
     versions:
@@ -16,8 +16,6 @@ features:
     compressions:
         - COMPRESSION_IDENTITY
     stream_types:
-        - STREAM_TYPE_UNARY
-        - STREAM_TYPE_SERVER_STREAM
         - STREAM_TYPE_CLIENT_STREAM
         - STREAM_TYPE_HALF_DUPLEX_BIDI_STREAM
         - STREAM_TYPE_FULL_DUPLEX_BIDI_STREAM

@@ -6,9 +6,9 @@
 //! handing the same service a synthesized Connect streaming request, whose
 //! body is fed from the client's `B` and `C` messages. The streaming
 //! response that comes back is translated into `M`, `B` and `S` messages.
-//! Every RPC kind, unary included, goes through the service's ordinary
-//! streaming path, so interceptors, limits and the deadline policy apply
-//! unchanged.
+//! Only client- and bidi-streaming procedures are served. They go through the
+//! service's ordinary streaming path, so interceptors, limits and the
+//! deadline policy apply unchanged.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -47,6 +47,7 @@ use crate::codec::CodecFormat;
 use crate::dispatcher::Dispatcher;
 use crate::envelope::{EnvelopeAssembler, flags};
 use crate::error::ConnectError;
+use crate::router::MethodKind;
 use crate::service::{ConnectRpcBody, ConnectRpcService, DRAIN_TIMEOUT, end_stream_error_json};
 
 /// Request messages that may wait for the handler beyond the one the session
@@ -57,8 +58,8 @@ const REQUEST_QUEUE: usize = 1;
 /// flushed together.
 const WRITE_BATCH: usize = 64 * 1024;
 
-/// Marks a request a session synthesized, whose unary methods use streaming
-/// framing, and carries back a request message that did not decode (§6.1).
+/// Marks a request a session synthesized, and carries back a request message
+/// that did not decode (§6.1).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WebSocketDispatch {
     undecodable: Arc<OnceLock<String>>,
@@ -163,6 +164,23 @@ pub(crate) fn is_upgrade(headers: &http::HeaderMap) -> bool {
         && wire::header_has_token(headers, &header::UPGRADE, "websocket")
 }
 
+/// The kind of the procedure at `path`, if `dispatcher` serves one.
+fn method_kind<D: Dispatcher>(dispatcher: &D, path: &str) -> Option<MethodKind> {
+    dispatcher
+        .lookup(path.strip_prefix('/').unwrap_or(path))
+        .map(|method| method.kind)
+}
+
+/// The kind of a procedure that is not served over WebSocket, if `kind`
+/// is not. Only procedures that take a stream of requests are.
+fn refused_kind(kind: MethodKind) -> Option<&'static str> {
+    match kind {
+        MethodKind::ClientStreaming | MethodKind::BidiStreaming => None,
+        MethodKind::Unary => Some("unary"),
+        MethodKind::ServerStreaming => Some("server-streaming"),
+    }
+}
+
 /// Route a request by its upgrade headers and the configured path prefix
 /// (§4.2). Without a prefix, every path serves both bindings; with one,
 /// paths under it serve only WebSocket and the rest only HTTP.
@@ -182,16 +200,11 @@ pub(crate) fn route<B>(config: &WebSocketConfig, req: &Request<B>) -> Route {
     {
         Some(rest) if upgrade => Route::Upgrade(rest.to_owned()),
         Some(_) => {
-            let mut response = reject(
-                StatusCode::UPGRADE_REQUIRED,
-                "this path serves Connect over WebSocket; send an upgrade request",
-            );
+            let mut response = Response::new(ConnectRpcBody::Full(Full::new(Bytes::new())));
+            *response.status_mut() = StatusCode::NOT_FOUND;
             response
                 .headers_mut()
-                .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-            response
-                .headers_mut()
-                .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+                .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
             Route::Respond(Box::new(response))
         }
         None if upgrade => Route::Respond(Box::new(reject(
@@ -202,10 +215,8 @@ pub(crate) fn route<B>(config: &WebSocketConfig, req: &Request<B>) -> Route {
     }
 }
 
-fn reject(status: StatusCode, message: &'static str) -> Response<ConnectRpcBody> {
-    let mut response = Response::new(ConnectRpcBody::Full(Full::new(Bytes::from_static(
-        message.as_bytes(),
-    ))));
+fn reject(status: StatusCode, message: impl Into<Bytes>) -> Response<ConnectRpcBody> {
+    let mut response = Response::new(ConnectRpcBody::Full(Full::new(message.into())));
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -215,8 +226,9 @@ fn reject(status: StatusCode, message: &'static str) -> Response<ConnectRpcBody>
 }
 
 /// Validate a handshake and, if it is acceptable, answer it with `101` and
-/// start the session. Connection-level failures are HTTP statuses (§4.5);
-/// RPC-level ones are reported in-band once the session is open.
+/// start the session. Connection-level failures, and a procedure that is
+/// not served over WebSocket, are HTTP statuses (§4.5); RPC-level failures
+/// are reported in-band once the session is open.
 pub(crate) fn accept<D, B>(
     service: ConnectRpcService<D>,
     config: Arc<WebSocketConfig>,
@@ -231,6 +243,30 @@ where
         return reject(
             StatusCode::BAD_REQUEST,
             "a WebSocket handshake must be a GET request",
+        );
+    }
+    // Before anything about the procedure is revealed to a page the origin
+    // policy refuses.
+    if !config.origin_allowed(&parts.headers) {
+        tracing::debug!(
+            origin = ?parts.headers.get(header::ORIGIN),
+            host = ?parts.headers.get(header::HOST),
+            "refused a cross-origin WebSocket handshake; \
+             see WebSocketConfig::with_allowed_origins"
+        );
+        return reject(
+            StatusCode::FORBIDDEN,
+            "cross-origin WebSocket handshake refused",
+        );
+    }
+    let kind = method_kind(service.dispatcher(), &procedure);
+    if let Some(refused) = kind.and_then(refused_kind) {
+        return reject(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{procedure} is {refused}; Connect over WebSocket serves only \
+                 client- and bidi-streaming procedures, so call it over HTTP"
+            ),
         );
     }
     let version_ok = parts
@@ -269,12 +305,6 @@ where
             },
         );
     };
-    if !config.origin_allowed(&parts.headers) {
-        return reject(
-            StatusCode::FORBIDDEN,
-            "cross-origin WebSocket handshake refused",
-        );
-    }
     let Some(on_upgrade) = parts.extensions.remove::<OnUpgrade>() else {
         if parts.version == http::Version::HTTP_11 {
             tracing::error!(
@@ -297,11 +327,7 @@ where
         .remove::<SessionTracker>()
         .map(|tracker| tracker.guard());
     // A browser can read an `S` but not a refused handshake (§4.5).
-    let timeout = if service
-        .dispatcher()
-        .lookup(procedure.strip_prefix('/').unwrap_or(&procedure))
-        .is_none()
-    {
+    let timeout = if kind.is_none() {
         Err(ConnectError::unimplemented(format!(
             "method not found: {procedure}"
         )))

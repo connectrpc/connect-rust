@@ -671,11 +671,13 @@ impl ConnectionConfig {
     ///
     /// Connect over WebSocket refuses HTTP/2 WebSockets, and a browser that
     /// sees the setting on an HTTP/2 connection uses it instead of falling
-    /// back to HTTP/1.1. [`Server`] turns it off for a service with
-    /// [`ConnectRpcService::with_websocket`]; turn it off yourself when
+    /// back to HTTP/1.1. [`Server`] turns it off for a service that serves
+    /// Connect over WebSocket, which with the `websocket` feature is every
+    /// service not built with `ConnectRpcService::without_websocket`, and
+    /// ignores `true` here for such a service. Turn it off yourself when
     /// serving such a service through `connectrpc::axum::serve` or
     /// [`serve_connection`] over TLS. Leave it on for an axum app with its
-    /// own HTTP/2 WebSocket routes.
+    /// own HTTP/2 WebSocket routes, served `without_websocket`.
     #[must_use]
     pub fn with_http2_extended_connect(mut self, enabled: bool) -> Self {
         self.http2_extended_connect = enabled;
@@ -1316,18 +1318,29 @@ impl Server {
         self
     }
 
-    /// Accept Connect over WebSocket on every registered procedure.
+    /// Change the Connect-over-WebSocket settings, which are on by default.
     ///
-    /// Delegates to [`ConnectRpcService::with_websocket`]. The server's
-    /// HTTP/1.1 connections support the upgrade, so nothing else is needed;
-    /// a server restricted to HTTP/2 cannot accept the handshake. The server
-    /// stops advertising HTTP/2 WebSockets, overriding
+    /// Delegates to [`ConnectRpcService::with_websocket_config`]. With the
+    /// `websocket` feature the server serves it on client- and
+    /// bidi-streaming procedures without this call. Its HTTP/1.1
+    /// connections support the upgrade, so nothing else is needed; a server
+    /// restricted to HTTP/2 cannot accept the handshake. While WebSocket is
+    /// on, the server does not advertise HTTP/2 WebSockets, overriding
     /// [`ConnectionConfig::with_http2_extended_connect`].
     #[cfg(feature = "websocket")]
     #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
     #[must_use]
-    pub fn with_websocket(mut self, config: crate::websocket::WebSocketConfig) -> Self {
-        self.service = self.service.with_websocket(config);
+    pub fn with_websocket_config(mut self, config: crate::websocket::WebSocketConfig) -> Self {
+        self.service = self.service.with_websocket_config(config);
+        self
+    }
+
+    /// Stop serving Connect over WebSocket. Delegates to
+    /// [`ConnectRpcService::without_websocket`], which exists without the
+    /// `websocket` feature.
+    #[must_use]
+    pub fn without_websocket(mut self) -> Self {
+        self.service = self.service.without_websocket();
         self
     }
 
@@ -2008,9 +2021,10 @@ fn connection_for<D: Dispatcher>(
 #[cfg(all(feature = "websocket", feature = "server-tls"))]
 fn note_http1_refused(accept: &AcceptConfig) {
     if accept.tls.as_deref().is_some_and(refuses_http1) {
-        tracing::warn!(
+        tracing::info!(
             "the TLS configuration's ALPN list leaves out http/1.1, so no client \
-             can open a Connect-over-WebSocket RPC"
+             can open a Connect-over-WebSocket RPC; call without_websocket() if \
+             that is intended"
         );
     }
 }
@@ -4195,31 +4209,44 @@ mod tests {
     /// HTTP/2 SETTINGS_ENABLE_CONNECT_PROTOCOL identifier (RFC 8441 §3).
     const SETTINGS_ENABLE_CONNECT_PROTOCOL_ID: u16 = 0x8;
 
-    /// The server advertises extended CONNECT, so HTTP/2 WebSocket requests
-    /// reach the service.
+    /// Without Connect over WebSocket, the server advertises extended
+    /// CONNECT, so HTTP/2 WebSocket requests reach the service.
     #[tokio::test]
     async fn extended_connect_is_advertised_in_settings() {
         let bound = Server::bind("127.0.0.1:0").await.unwrap();
         let addr = bound.local_addr().unwrap();
-        let serve = tokio::spawn(bound.serve(Router::new()));
+        let service = ConnectRpcService::new(Router::new());
+        #[cfg(feature = "websocket")]
+        let service = service.without_websocket();
+        let serve = tokio::spawn(bound.serve_with_service(service));
         let advertised = read_advertised_setting(addr, SETTINGS_ENABLE_CONNECT_PROTOCOL_ID).await;
         assert_eq!(advertised, Some(1));
         serve.abort();
     }
 
-    /// A service that speaks Connect over WebSocket refuses HTTP/2
-    /// WebSockets, so the server must not invite browsers to use them.
+    /// A service that speaks Connect over WebSocket, as every service does
+    /// by default, refuses HTTP/2 WebSockets, so the server must not invite
+    /// browsers to use them.
     #[cfg(feature = "websocket")]
     #[tokio::test]
     async fn extended_connect_is_not_advertised_with_websocket() {
         let bound = Server::bind("127.0.0.1:0").await.unwrap();
         let addr = bound.local_addr().unwrap();
-        let service = ConnectRpcService::new(Router::new())
-            .with_websocket(crate::websocket::WebSocketConfig::new());
-        let serve = tokio::spawn(bound.serve_with_service(service));
+        let serve = tokio::spawn(bound.serve(Router::new()));
         let advertised = read_advertised_setting(addr, SETTINGS_ENABLE_CONNECT_PROTOCOL_ID).await;
         assert_eq!(advertised, None);
         serve.abort();
+    }
+
+    #[cfg(feature = "websocket")]
+    #[test]
+    fn server_websocket_switches_reach_the_service() {
+        let server = Server::new(Router::new());
+        assert!(server.service.websocket_enabled());
+        let server = server.without_websocket();
+        assert!(!server.service.websocket_enabled());
+        let server = server.with_websocket_config(crate::websocket::WebSocketConfig::new());
+        assert!(server.service.websocket_enabled());
     }
 
     /// Open a raw HTTP/2 connection, send the client preface plus an empty
