@@ -1455,7 +1455,7 @@ impl<D: Dispatcher> ConnectRpcService<D> {
             deadline_policy: DeadlinePolicy::new(),
             interceptors: InterceptorChain::default(),
             #[cfg(feature = "websocket")]
-            websocket: Some(Arc::new(crate::websocket::WebSocketConfig::new())),
+            websocket: None,
         }
     }
 
@@ -1556,38 +1556,20 @@ impl<D: Dispatcher> ConnectRpcService<D> {
         self
     }
 
-    /// Change the Connect-over-WebSocket settings, which are on by default,
-    /// from the default [`WebSocketConfig`](crate::websocket::WebSocketConfig).
+    /// Accept Connect over WebSocket on the client- and bidi-streaming
+    /// procedures, in addition to Connect, gRPC and gRPC-Web over HTTP.
     ///
-    /// With the `websocket` feature, every client- and bidi-streaming
-    /// procedure accepts Connect over WebSocket as well as HTTP, with no call
-    /// needed. Cargo features are unified across a build, so a dependency
-    /// that enables the feature turns it on for every service; opt a service
-    /// out with [`without_websocket`](Self::without_websocket). This call
-    /// also turns WebSocket back on after `without_websocket`. See the
+    /// A request carrying `Connection: Upgrade` and `Upgrade: websocket` is
+    /// a WebSocket handshake; anything else is served as before. A later call
+    /// replaces the earlier config. See the
     /// [`websocket`](crate::websocket) module for the protocol, the server
     /// requirements, and where authentication belongs.
     #[cfg(feature = "websocket")]
     #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
     #[must_use]
-    pub fn with_websocket_config(mut self, config: crate::websocket::WebSocketConfig) -> Self {
+    pub fn with_websocket(mut self, config: crate::websocket::WebSocketConfig) -> Self {
         self.websocket = Some(Arc::new(config));
         self
-    }
-
-    /// Stop serving Connect over WebSocket. A WebSocket handshake is then
-    /// served like any other HTTP request, and fails as one.
-    ///
-    /// This exists without the `websocket` feature, where it does nothing,
-    /// so a crate can opt out whether or not another crate in the build
-    /// turns the feature on.
-    #[must_use]
-    pub fn without_websocket(self) -> Self {
-        Self {
-            #[cfg(feature = "websocket")]
-            websocket: None,
-            ..self
-        }
     }
 
     #[cfg(all(feature = "websocket", feature = "server"))]

@@ -330,7 +330,7 @@ The Quick Start above shows the unary path. For everything else, see the user gu
 | `server-tls` | No      | TLS for the built-in server (`Server::with_tls`) |
 | `tls`        | No      | Convenience: enables both `server-tls` + `client-tls` |
 | `axum`       | No      | Axum integration (`Router::into_axum_service`); the `connectrpc::axum` module also needs `server`, and `serve_tls` needs `server-tls` |
-| `websocket`  | No      | Serve Connect over WebSocket on client- and bidi-streaming procedures; once the feature is enabled (by any crate in the build), every service serves it unless built with `without_websocket()`. Server only. See [docs/guide.md#connect-over-websocket](docs/guide.md#connect-over-websocket) |
+| `websocket`  | No      | Serve Connect over WebSocket on client- and bidi-streaming procedures, for a service built with `with_websocket`. Server only. See [docs/guide.md#connect-over-websocket](docs/guide.md#connect-over-websocket) |
 
 ### wasm32
 

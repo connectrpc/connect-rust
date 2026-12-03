@@ -8,22 +8,19 @@
 //!
 //! # Server
 //!
-//! With this feature, every [`ConnectRpcService`](crate::ConnectRpcService)
-//! (and so every `Server`) serves Connect over WebSocket on its client- and
-//! bidi-streaming procedures, at the same path as Connect over HTTP, told
-//! apart by the upgrade headers. A handshake for a unary or
-//! server-streaming procedure is refused with `400`; call those over HTTP.
-//! Change the settings with
-//! [`ConnectRpcService::with_websocket_config`](crate::ConnectRpcService::with_websocket_config),
-//! or turn WebSocket off with
-//! [`ConnectRpcService::without_websocket`](crate::ConnectRpcService::without_websocket)
-//! (`Server` has both too):
+//! Pass a [`WebSocketConfig`] to
+//! [`ConnectRpcService::with_websocket`](crate::ConnectRpcService::with_websocket)
+//! (or `Server::with_websocket`), and the service's client- and
+//! bidi-streaming procedures accept Connect over WebSocket at the same path
+//! as Connect over HTTP, told apart by the upgrade headers. A WebSocket RPC
+//! to a unary or server-streaming procedure fails with `unimplemented`
+//! without calling the handler; call those over HTTP.
 //!
 //! ```rust,ignore
 //! use connectrpc::{ConnectRpcService, websocket::WebSocketConfig};
 //!
 //! let service = ConnectRpcService::new(router)
-//!     .with_websocket_config(WebSocketConfig::new().with_allowed_origins(["https://app.example"]));
+//!     .with_websocket(WebSocketConfig::new().with_allowed_origins(["https://app.example"]));
 //! ```
 //!
 //! The upgrade needs an HTTP/1.1 connection whose server supports hyper
@@ -31,10 +28,9 @@
 //! `axum::serve` all do. In your own accept loop, serve connections with
 //! hyper-util's `serve_connection_with_upgrades`, or with `.with_upgrades()`
 //! on hyper's HTTP/1 connection; otherwise the handshake fails with a `500`.
-//! An RPC over WebSocket runs through the same
-//! interceptors, limits, and deadline policy as one over HTTP. Handlers and
-//! interceptors can tell the two apart with the [`WebSocketRpc`] request
-//! extension.
+//! An RPC over WebSocket runs through the same interceptors, limits, and
+//! deadline policy as one over HTTP. Handlers and interceptors can tell the
+//! two apart with the [`WebSocketRpc`] request extension.
 //!
 //! A WebSocket handshake cannot carry a request body, and a browser cannot
 //! set headers on it, so the client sends its request headers in an opening
@@ -65,7 +61,8 @@
 //!
 //! - 1000 after a normal end, an error from the handler, a handler that set
 //!   a `connect-` response header or trailer (reported as `internal`), or an
-//!   RPC refused in-band (a bad or zero `connect-timeout-ms`, a deadline);
+//!   RPC refused in-band (a bad or zero `connect-timeout-ms`, a deadline, a
+//!   procedure that is unknown or not served over WebSocket);
 //! - 1001 when the server shuts down;
 //! - 1002 after a protocol error by the client, including a request message
 //!   that does not decode, and 1009 after an oversized message or metadata
@@ -87,11 +84,13 @@
 //!   direction, and no message-level compression exists in this binding.
 //! - WebSocket over HTTP/2 (RFC 8441 extended CONNECT) is refused; the
 //!   handshake must be HTTP/1.1.
-//! - Unary and server-streaming procedures: their handshakes get `400`.
+//! - Unary and server-streaming procedures: their RPCs fail with
+//!   `unimplemented`.
 //! - Without the `json` feature only `connectrpc.1+proto` is served; a
 //!   handshake that offers only `connectrpc.1+json` gets `400`.
-//! - A WebSocket client transport. Call a client- or bidi-streaming procedure from a
-//!   browser with its own `WebSocket` through a JavaScript Connect client.
+//! - A WebSocket client transport. Call a client- or bidi-streaming
+//!   procedure from a browser with its own `WebSocket` through a JavaScript
+//!   Connect client.
 //!
 //! [`Interceptor`]: crate::Interceptor
 
@@ -194,8 +193,8 @@ impl WebSocketConfig {
     /// upgrades by URL alone.
     ///
     /// With a prefix, `/{prefix}/{service}/{method}` accepts only upgrades
-    /// (anything else gets `404`), and the bare procedure
-    /// paths accept only plain HTTP (an upgrade there gets `400`). WebSocket
+    /// (anything else gets `404`), and the bare procedure paths accept only
+    /// plain HTTP (an upgrade there gets `400`). WebSocket
     /// clients include the prefix in their base URL, such as
     /// `https://host/ws`. Leading and trailing `/` are ignored, so `"ws"`,
     /// `"/ws"` and `"/ws/"` are the same prefix; an empty prefix turns the

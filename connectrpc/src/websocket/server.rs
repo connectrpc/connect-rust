@@ -226,9 +226,9 @@ fn reject(status: StatusCode, message: impl Into<Bytes>) -> Response<ConnectRpcB
 }
 
 /// Validate a handshake and, if it is acceptable, answer it with `101` and
-/// start the session. Connection-level failures, and a procedure that is
-/// not served over WebSocket, are HTTP statuses (§4.5); RPC-level failures
-/// are reported in-band once the session is open.
+/// start the session. Connection-level failures are HTTP statuses (§4.5);
+/// RPC-level failures, including a procedure that is not served over
+/// WebSocket, are reported in-band once the session is open.
 pub(crate) fn accept<D, B>(
     service: ConnectRpcService<D>,
     config: Arc<WebSocketConfig>,
@@ -257,16 +257,6 @@ where
         return reject(
             StatusCode::FORBIDDEN,
             "cross-origin WebSocket handshake refused",
-        );
-    }
-    let kind = method_kind(service.dispatcher(), &procedure);
-    if let Some(refused) = kind.and_then(refused_kind) {
-        return reject(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "{procedure} is {refused}; Connect over WebSocket serves only \
-                 client- and bidi-streaming procedures, so call it over HTTP"
-            ),
         );
     }
     let version_ok = parts
@@ -327,12 +317,17 @@ where
         .remove::<SessionTracker>()
         .map(|tracker| tracker.guard());
     // A browser can read an `S` but not a refused handshake (§4.5).
-    let timeout = if kind.is_none() {
-        Err(ConnectError::unimplemented(format!(
+    let timeout = match method_kind(service.dispatcher(), &procedure) {
+        None => Err(ConnectError::unimplemented(format!(
             "method not found: {procedure}"
-        )))
-    } else {
-        wire::parse_timeout_param(parts.uri.query())
+        ))),
+        Some(kind) => match refused_kind(kind) {
+            Some(refused) => Err(ConnectError::unimplemented(format!(
+                "{procedure} is {refused}; Connect over WebSocket serves only \
+                 client- and bidi-streaming procedures, so call it over HTTP"
+            ))),
+            None => wire::parse_timeout_param(parts.uri.query()),
+        },
     };
     let handshake = Handshake {
         accepted_at: Instant::now(),

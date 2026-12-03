@@ -1,16 +1,15 @@
 kind: Added
 body: |-
     Connect over WebSocket on the server, behind the new `websocket` feature.
-    Once the feature is enabled, by any crate in the build, every
-    `ConnectRpcService` (and `Server`) serves its client- and bidi-streaming
-    procedures over WebSocket as well as HTTP, accepting same-host origins
-    only; a WebSocket handshake for a unary or server-streaming procedure
-    gets `400`. `with_websocket_config` changes the settings and
-    `without_websocket` turns it off. By default a client may set no
+    It is off until `ConnectRpcService::with_websocket` (or
+    `Server::with_websocket`) is called, which serves the client- and
+    bidi-streaming procedures over WebSocket as well as HTTP, accepting
+    same-host origins only; a WebSocket RPC to a unary or server-streaming
+    procedure fails with `unimplemented`. By default a client may set no
     request headers in its opening metadata message (list them with
     `WebSocketConfig::with_allowed_headers`), a cross-origin handshake gets
     `403` (`with_allowed_origins`), and WebSocket shares each procedure's
-    path (`with_path_prefix` moves it under a prefix). While it is on, `Server` stops
+    path (`with_path_prefix` moves it under a prefix). With it, `Server` stops
     advertising HTTP/2 extended CONNECT (RFC 8441);
     `ConnectionConfig::with_http2_extended_connect` lets other hosts do the
     same. There is no WebSocket client transport.
