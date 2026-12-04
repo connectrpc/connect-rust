@@ -144,6 +144,18 @@ pub struct TestSuite {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
     )]
     pub relies_on_message_receive_limit: bool,
+    /// If true, the cases in this suite rely on WebSocket streaming for the
+    /// Connect protocol and will only be run over WebSocket. (Should only be
+    /// true if the only relevant protocol is Connect.)
+    ///
+    /// Field 13: `relies_on_websocket`
+    #[serde(
+        rename = "reliesOnWebsocket",
+        alias = "relies_on_websocket",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub relies_on_websocket: bool,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -166,6 +178,7 @@ impl ::core::fmt::Debug for TestSuite {
                 "relies_on_message_receive_limit",
                 &self.relies_on_message_receive_limit,
             )
+            .field("relies_on_websocket", &self.relies_on_websocket)
             .finish()
     }
 }
@@ -263,6 +276,9 @@ impl ::buffa::Message for TestSuite {
         if self.relies_on_message_receive_limit {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
+        if self.relies_on_websocket {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -355,6 +371,9 @@ impl ::buffa::Message for TestSuite {
                 self.relies_on_message_receive_limit,
                 buf,
             );
+        }
+        if self.relies_on_websocket {
+            ::buffa::types::put_bool_field(13u32, self.relies_on_websocket, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -584,6 +603,13 @@ impl ::buffa::Message for TestSuite {
                 )?;
                 self.relies_on_message_receive_limit = ::buffa::types::decode_bool(buf)?;
             }
+            13u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.relies_on_websocket = ::buffa::types::decode_bool(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -604,6 +630,7 @@ impl ::buffa::Message for TestSuite {
         self.relies_on_tls_client_certs = false;
         self.relies_on_connect_get = false;
         self.relies_on_message_receive_limit = false;
+        self.relies_on_websocket = false;
         self.__buffa_unknown_fields.clear();
     }
 }

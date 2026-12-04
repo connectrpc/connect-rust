@@ -163,22 +163,10 @@ pub enum Protocol {
     PROTOCOL_UNSPECIFIED = 0i32,
     PROTOCOL_CONNECT = 1i32,
     PROTOCOL_GRPC = 2i32,
-    PROTOCOL_GRPC_WEB = 3i32,
-    /// The Connect protocol carried over a WebSocket connection, as described
-    /// by the Connect-over-WebSocket specification. The handshake is always an
-    /// HTTP/1.1 request, so this protocol is only tested with HTTP_VERSION_1. All
-    /// stream types, including full-duplex bidi streams, work over it.
-    ///
-    /// Messages are compressed by the WebSocket layer (permessage-deflate), not
-    /// by Connect, so this protocol is only tested with COMPRESSION_IDENTITY.
-    ///
-    /// An implementation opts into this protocol by listing it in the features
-    /// of its configuration. It is never included by default.
-    ///
     /// TODO: Support add'l protocols:
     /// PROTOCOL_GRPC_WEB_TEXT = 4;
     /// PROTOCOL_REST_TRANSCODING = 5;
-    PROTOCOL_CONNECT_WEBSOCKET = 6i32,
+    PROTOCOL_GRPC_WEB = 3i32,
 }
 impl Protocol {
     ///Idiomatic alias for [`Self::PROTOCOL_UNSPECIFIED`]; `Debug` prints the variant name.
@@ -193,9 +181,6 @@ impl Protocol {
     ///Idiomatic alias for [`Self::PROTOCOL_GRPC_WEB`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const GrpcWeb: Self = Self::PROTOCOL_GRPC_WEB;
-    ///Idiomatic alias for [`Self::PROTOCOL_CONNECT_WEBSOCKET`]; `Debug` prints the variant name.
-    #[allow(non_upper_case_globals)]
-    pub const ConnectWebsocket: Self = Self::PROTOCOL_CONNECT_WEBSOCKET;
 }
 impl ::core::default::Default for Protocol {
     fn default() -> Self {
@@ -295,7 +280,6 @@ impl ::buffa::Enumeration for Protocol {
             1i32 => ::core::option::Option::Some(Self::PROTOCOL_CONNECT),
             2i32 => ::core::option::Option::Some(Self::PROTOCOL_GRPC),
             3i32 => ::core::option::Option::Some(Self::PROTOCOL_GRPC_WEB),
-            6i32 => ::core::option::Option::Some(Self::PROTOCOL_CONNECT_WEBSOCKET),
             _ => ::core::option::Option::None,
         }
     }
@@ -308,7 +292,6 @@ impl ::buffa::Enumeration for Protocol {
             Self::PROTOCOL_CONNECT => "PROTOCOL_CONNECT",
             Self::PROTOCOL_GRPC => "PROTOCOL_GRPC",
             Self::PROTOCOL_GRPC_WEB => "PROTOCOL_GRPC_WEB",
-            Self::PROTOCOL_CONNECT_WEBSOCKET => "PROTOCOL_CONNECT_WEBSOCKET",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -319,9 +302,6 @@ impl ::buffa::Enumeration for Protocol {
             "PROTOCOL_CONNECT" => ::core::option::Option::Some(Self::PROTOCOL_CONNECT),
             "PROTOCOL_GRPC" => ::core::option::Option::Some(Self::PROTOCOL_GRPC),
             "PROTOCOL_GRPC_WEB" => ::core::option::Option::Some(Self::PROTOCOL_GRPC_WEB),
-            "PROTOCOL_CONNECT_WEBSOCKET" => {
-                ::core::option::Option::Some(Self::PROTOCOL_CONNECT_WEBSOCKET)
-            }
             _ => ::core::option::Option::None,
         }
     }
@@ -331,7 +311,6 @@ impl ::buffa::Enumeration for Protocol {
             Self::PROTOCOL_CONNECT,
             Self::PROTOCOL_GRPC,
             Self::PROTOCOL_GRPC_WEB,
-            Self::PROTOCOL_CONNECT_WEBSOCKET,
         ]
     }
 }
@@ -1493,6 +1472,17 @@ pub struct Features {
         skip_serializing_if = "::core::option::Option::is_none"
     )]
     pub supports_message_receive_limit: ::core::option::Option<bool>,
+    /// Whether WebSocket streaming is supported for the Connect protocol.
+    /// If absent, false is assumed. This should not be set unless the
+    /// Connect protocol and HTTP/1.1 are supported.
+    ///
+    /// Field 13: `supports_websocket`
+    #[serde(
+        rename = "supportsWebsocket",
+        alias = "supports_websocket",
+        skip_serializing_if = "::core::option::Option::is_none"
+    )]
+    pub supports_websocket: ::core::option::Option<bool>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -1518,6 +1508,7 @@ impl ::core::fmt::Debug for Features {
                 "supports_message_receive_limit",
                 &self.supports_message_receive_limit,
             )
+            .field("supports_websocket", &self.supports_websocket)
             .finish()
     }
 }
@@ -1576,6 +1567,13 @@ impl Features {
     ///Sets [`Self::supports_message_receive_limit`] to `Some(value)`, consuming and returning `self`.
     pub fn with_supports_message_receive_limit(mut self, value: bool) -> Self {
         self.supports_message_receive_limit = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::supports_websocket`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_supports_websocket(mut self, value: bool) -> Self {
+        self.supports_websocket = Some(value);
         self
     }
 }
@@ -1658,6 +1656,9 @@ impl ::buffa::Message for Features {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
         if self.supports_message_receive_limit.is_some() {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if self.supports_websocket.is_some() {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -1745,6 +1746,9 @@ impl ::buffa::Message for Features {
         }
         if let Some(v) = self.supports_message_receive_limit {
             ::buffa::types::put_bool_field(12u32, v, buf);
+        }
+        if let Some(v) = self.supports_websocket {
+            ::buffa::types::put_bool_field(13u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2012,6 +2016,15 @@ impl ::buffa::Message for Features {
                     ::buffa::types::decode_bool(buf)?,
                 );
             }
+            13u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.supports_websocket = ::core::option::Option::Some(
+                    ::buffa::types::decode_bool(buf)?,
+                );
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2032,6 +2045,7 @@ impl ::buffa::Message for Features {
         self.supports_half_duplex_bidi_over_http1 = ::core::option::Option::None;
         self.supports_connect_get = ::core::option::Option::None;
         self.supports_message_receive_limit = ::core::option::Option::None;
+        self.supports_websocket = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -2154,6 +2168,16 @@ pub struct ConfigCase {
         skip_serializing_if = "::core::option::Option::is_none"
     )]
     pub use_message_receive_limit: ::core::option::Option<bool>,
+    /// If absent, indicates cases that do not use WebSocket but also
+    /// cases that use WebSocket if features indicate it is supported.
+    ///
+    /// Field 9: `use_websocket`
+    #[serde(
+        rename = "useWebsocket",
+        alias = "use_websocket",
+        skip_serializing_if = "::core::option::Option::is_none"
+    )]
+    pub use_websocket: ::core::option::Option<bool>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -2169,6 +2193,7 @@ impl ::core::fmt::Debug for ConfigCase {
             .field("use_tls", &self.use_tls)
             .field("use_tls_client_certs", &self.use_tls_client_certs)
             .field("use_message_receive_limit", &self.use_message_receive_limit)
+            .field("use_websocket", &self.use_websocket)
             .finish()
     }
 }
@@ -2199,6 +2224,13 @@ impl ConfigCase {
     ///Sets [`Self::use_message_receive_limit`] to `Some(value)`, consuming and returning `self`.
     pub fn with_use_message_receive_limit(mut self, value: bool) -> Self {
         self.use_message_receive_limit = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::use_websocket`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_use_websocket(mut self, value: bool) -> Self {
+        self.use_websocket = Some(value);
         self
     }
 }
@@ -2261,6 +2293,9 @@ impl ::buffa::Message for ConfigCase {
         if self.use_message_receive_limit.is_some() {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
+        if self.use_websocket.is_some() {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -2309,6 +2344,9 @@ impl ::buffa::Message for ConfigCase {
         }
         if let Some(v) = self.use_message_receive_limit {
             ::buffa::types::put_bool_field(8u32, v, buf);
+        }
+        if let Some(v) = self.use_websocket {
+            ::buffa::types::put_bool_field(9u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2395,6 +2433,15 @@ impl ::buffa::Message for ConfigCase {
                     ::buffa::types::decode_bool(buf)?,
                 );
             }
+            9u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.use_websocket = ::core::option::Option::Some(
+                    ::buffa::types::decode_bool(buf)?,
+                );
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2411,6 +2458,7 @@ impl ::buffa::Message for ConfigCase {
         self.use_tls = ::core::option::Option::None;
         self.use_tls_client_certs = ::core::option::Option::None;
         self.use_message_receive_limit = ::core::option::Option::None;
+        self.use_websocket = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }

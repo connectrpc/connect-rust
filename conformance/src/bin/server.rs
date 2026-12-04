@@ -999,7 +999,7 @@ async fn main() -> Result<()> {
         request.use_tls
     );
 
-    let protocol = request
+    let _protocol = request
         .protocol
         .as_known()
         .unwrap_or(Protocol::PROTOCOL_UNSPECIFIED);
@@ -1101,7 +1101,9 @@ async fn main() -> Result<()> {
 
     // Serve requests using our custom hyper-based server
     let mut connect_service = ConnectRpcService::new(router).with_limits(limits);
-    if protocol == Protocol::PROTOCOL_CONNECT_WEBSOCKET {
+    // The conformance runner sets use_websocket when the server must accept
+    // WebSocket streaming
+    if request.use_websocket {
         connect_service = connect_service.with_websocket(
             WebSocketConfig::new().with_allowed_headers(request.websocket_allowed_headers),
         );

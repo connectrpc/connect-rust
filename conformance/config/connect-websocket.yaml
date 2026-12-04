@@ -3,13 +3,15 @@
 # Connect over WebSocket needs HTTP/1.1, since the handshake is an HTTP/1.1
 # upgrade. It is tested only with identity compression, because WebSocket
 # compresses at its own layer. The server serves it only on client- and
-# bidi-streaming procedures, so only those stream types are listed.
+# bidi-streaming procedures, so only those stream types are listed. The
+# runner also runs the cases of this config that do not use WebSocket,
+# which connect-only.yaml and connect-tls.yaml run too.
 
 features:
     versions:
         - HTTP_VERSION_1
     protocols:
-        - PROTOCOL_CONNECT_WEBSOCKET
+        - PROTOCOL_CONNECT
     codecs:
         - CODEC_PROTO
         - CODEC_JSON
@@ -26,3 +28,4 @@ features:
     supports_connect_get: false
     supports_message_receive_limit: true
     supports_half_duplex_bidi_over_http1: true
+    supports_websocket: true

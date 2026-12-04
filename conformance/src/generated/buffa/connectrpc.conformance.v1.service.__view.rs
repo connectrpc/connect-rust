@@ -37,7 +37,7 @@ pub struct UnaryResponseDefinitionView<'a> {
     /// server under test, you can ignore this field or respond with an error if the
     /// server receives a request where it is set.
     ///
-    /// It is the PROTOCOL_CONNECT_WEBSOCKET counterpart of raw_response.
+    /// It is the WebSocket counterpart of raw_response.
     ///
     /// Field 7: `raw_websocket_response`
     pub raw_websocket_response: ::buffa::MessageFieldView<
@@ -623,7 +623,7 @@ impl UnaryResponseDefinitionOwnedView {
     /// server under test, you can ignore this field or respond with an error if the
     /// server receives a request where it is set.
     ///
-    /// It is the PROTOCOL_CONNECT_WEBSOCKET counterpart of raw_response.
+    /// It is the WebSocket counterpart of raw_response.
     ///
     /// Field 7: `raw_websocket_response`
     #[must_use]
@@ -722,7 +722,7 @@ pub struct StreamResponseDefinitionView<'a> {
     /// server under test, you can ignore this field or respond with an error if the
     /// server receives a request where it is set.
     ///
-    /// It is the PROTOCOL_CONNECT_WEBSOCKET counterpart of raw_response.
+    /// It is the WebSocket counterpart of raw_response.
     ///
     /// Field 7: `raw_websocket_response`
     pub raw_websocket_response: ::buffa::MessageFieldView<
@@ -1278,7 +1278,7 @@ impl StreamResponseDefinitionOwnedView {
     /// server under test, you can ignore this field or respond with an error if the
     /// server receives a request where it is set.
     ///
-    /// It is the PROTOCOL_CONNECT_WEBSOCKET counterpart of raw_response.
+    /// It is the WebSocket counterpart of raw_response.
     ///
     /// Field 7: `raw_websocket_response`
     #[must_use]

@@ -85,6 +85,13 @@ pub struct ClientCompatRequestView<'a> {
     ///
     /// Field 14: `use_get_http_method`
     pub use_get_http_method: bool,
+    /// If protocol indicates Connect and stream type indicates client
+    /// stream or bidi stream, this instructs the client to use WebSocket
+    /// streaming when making the request. Request headers are then sent in
+    /// the client's M message, not in the HTTP headers of the handshake.
+    ///
+    /// Field 22: `use_websocket`
+    pub use_websocket: bool,
     /// Any request headers that should be sent as part of the request.
     /// These include only custom header metadata. Headers that are
     /// part of the relevant protocol (such as "content-type", etc) should
@@ -145,7 +152,7 @@ pub struct ClientCompatRequestView<'a> {
     /// or respond with an error if the client receives a request where
     /// it is set.
     ///
-    /// It is the PROTOCOL_CONNECT_WEBSOCKET counterpart of raw_request. When
+    /// It is the counterpart of raw_request when use_websocket is set. When
     /// present, it defines the handshake and the WebSocket messages that will be
     /// sent instead of the ones the client would otherwise produce. The above
     /// group of fields must still be provided and valid so that the reference
@@ -308,6 +315,13 @@ impl<'a> ::buffa::MessageView<'a> for ClientCompatRequestView<'a> {
                     ::buffa::encoding::WireType::Varint,
                 )?;
                 view.use_get_http_method = ::buffa::types::decode_bool(&mut cur)?;
+            }
+            22u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.use_websocket = ::buffa::types::decode_bool(&mut cur)?;
             }
             17u32 => {
                 ::buffa::encoding::check_wire_type(
@@ -474,6 +488,7 @@ impl<'a> ::buffa::MessageView<'a> for ClientCompatRequestView<'a> {
             method: self.method.map(|s| s.to_string()),
             stream_type: self.stream_type,
             use_get_http_method: self.use_get_http_method,
+            use_websocket: self.use_websocket,
             request_headers: self
                 .request_headers
                 .iter()
@@ -639,6 +654,9 @@ impl<'a> ::buffa::ViewEncode<'a> for ClientCompatRequestView<'a> {
                 += 2u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.use_websocket {
+            size += 2u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -758,6 +776,9 @@ impl<'a> ::buffa::ViewEncode<'a> for ClientCompatRequestView<'a> {
             );
             self.raw_websocket_request.write_to(__cache, buf);
         }
+        if self.use_websocket {
+            ::buffa::types::put_bool_field(22u32, self.use_websocket, buf);
+        }
         self.__buffa_unknown_fields.write_to(buf);
     }
 }
@@ -832,6 +853,9 @@ impl<'__a> ::serde::Serialize for ClientCompatRequestView<'__a> {
         }
         if self.use_get_http_method {
             __map.serialize_entry("useGetHttpMethod", &self.use_get_http_method)?;
+        }
+        if self.use_websocket {
+            __map.serialize_entry("useWebsocket", &self.use_websocket)?;
         }
         if !self.request_headers.is_empty() {
             __map.serialize_entry("requestHeaders", &*self.request_headers)?;
@@ -1082,6 +1106,16 @@ impl ClientCompatRequestOwnedView {
     pub fn use_get_http_method(&self) -> bool {
         self.0.reborrow().use_get_http_method
     }
+    /// If protocol indicates Connect and stream type indicates client
+    /// stream or bidi stream, this instructs the client to use WebSocket
+    /// streaming when making the request. Request headers are then sent in
+    /// the client's M message, not in the HTTP headers of the handshake.
+    ///
+    /// Field 22: `use_websocket`
+    #[must_use]
+    pub fn use_websocket(&self) -> bool {
+        self.0.reborrow().use_websocket
+    }
     /// Any request headers that should be sent as part of the request.
     /// These include only custom header metadata. Headers that are
     /// part of the relevant protocol (such as "content-type", etc) should
@@ -1165,7 +1199,7 @@ impl ClientCompatRequestOwnedView {
     /// or respond with an error if the client receives a request where
     /// it is set.
     ///
-    /// It is the PROTOCOL_CONNECT_WEBSOCKET counterpart of raw_request. When
+    /// It is the counterpart of raw_request when use_websocket is set. When
     /// present, it defines the handshake and the WebSocket messages that will be
     /// sent instead of the ones the client would otherwise produce. The above
     /// group of fields must still be provided and valid so that the reference
@@ -2101,7 +2135,7 @@ pub struct ClientResponseResultView<'a> {
     /// Field 7: `feedback`
     pub feedback: ::buffa::RepeatedView<'a, &'a str>,
     /// The following field is only set by the reference client, and only for
-    /// the PROTOCOL_CONNECT_WEBSOCKET protocol. It is the status code in the
+    /// requests that set use_websocket. It is the status code in the
     /// server's WebSocket Close frame. A connection that ended without a Close
     /// frame is reported as 1006, as RFC 6455 section 7.1.5 prescribes.
     /// If you are implementing a client-under-test, you should ignore this field
@@ -2649,7 +2683,7 @@ impl ClientResponseResultOwnedView {
         &self.0.reborrow().feedback
     }
     /// The following field is only set by the reference client, and only for
-    /// the PROTOCOL_CONNECT_WEBSOCKET protocol. It is the status code in the
+    /// requests that set use_websocket. It is the status code in the
     /// server's WebSocket Close frame. A connection that ended without a Close
     /// frame is reported as 1006, as RFC 6455 section 7.1.5 prescribes.
     /// If you are implementing a client-under-test, you should ignore this field

@@ -248,9 +248,6 @@ async fn execute_request(req: &ClientCompatRequest) -> ExecResult {
         }
         Protocol::PROTOCOL_GRPC => connectrpc::Protocol::Grpc,
         Protocol::PROTOCOL_GRPC_WEB => connectrpc::Protocol::GrpcWeb,
-        Protocol::PROTOCOL_CONNECT_WEBSOCKET => {
-            return ExecResult::Error("Connect over WebSocket has no client".to_string());
-        }
     };
 
     // Validate stream type

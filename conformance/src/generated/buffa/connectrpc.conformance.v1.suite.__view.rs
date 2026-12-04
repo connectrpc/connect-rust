@@ -87,6 +87,12 @@ pub struct TestSuiteView<'a> {
     ///
     /// Field 12: `relies_on_message_receive_limit`
     pub relies_on_message_receive_limit: bool,
+    /// If true, the cases in this suite rely on WebSocket streaming for the
+    /// Connect protocol and will only be run over WebSocket. (Should only be
+    /// true if the only relevant protocol is Connect.)
+    ///
+    /// Field 13: `relies_on_websocket`
+    pub relies_on_websocket: bool,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for TestSuiteView<'a> {
@@ -173,6 +179,13 @@ impl<'a> ::buffa::MessageView<'a> for TestSuiteView<'a> {
                 view.relies_on_message_receive_limit = ::buffa::types::decode_bool(
                     &mut cur,
                 )?;
+            }
+            13u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.relies_on_websocket = ::buffa::types::decode_bool(&mut cur)?;
             }
             3u32 => {
                 ::buffa::encoding::check_wire_type(
@@ -350,6 +363,7 @@ impl<'a> ::buffa::MessageView<'a> for TestSuiteView<'a> {
             relies_on_tls_client_certs: self.relies_on_tls_client_certs,
             relies_on_connect_get: self.relies_on_connect_get,
             relies_on_message_receive_limit: self.relies_on_message_receive_limit,
+            relies_on_websocket: self.relies_on_websocket,
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -426,6 +440,9 @@ impl<'a> ::buffa::ViewEncode<'a> for TestSuiteView<'a> {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
         if self.relies_on_message_receive_limit {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if self.relies_on_websocket {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -522,6 +539,9 @@ impl<'a> ::buffa::ViewEncode<'a> for TestSuiteView<'a> {
                 buf,
             );
         }
+        if self.relies_on_websocket {
+            ::buffa::types::put_bool_field(13u32, self.relies_on_websocket, buf);
+        }
         self.__buffa_unknown_fields.write_to(buf);
     }
 }
@@ -604,6 +624,9 @@ impl<'__a> ::serde::Serialize for TestSuiteView<'__a> {
                     "reliesOnMessageReceiveLimit",
                     &self.relies_on_message_receive_limit,
                 )?;
+        }
+        if self.relies_on_websocket {
+            __map.serialize_entry("reliesOnWebsocket", &self.relies_on_websocket)?;
         }
         __map.end()
     }
@@ -805,6 +828,15 @@ impl TestSuiteOwnedView {
     #[must_use]
     pub fn relies_on_message_receive_limit(&self) -> bool {
         self.0.reborrow().relies_on_message_receive_limit
+    }
+    /// If true, the cases in this suite rely on WebSocket streaming for the
+    /// Connect protocol and will only be run over WebSocket. (Should only be
+    /// true if the only relevant protocol is Connect.)
+    ///
+    /// Field 13: `relies_on_websocket`
+    #[must_use]
+    pub fn relies_on_websocket(&self) -> bool {
+        self.0.reborrow().relies_on_websocket
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<TestSuiteView<'static>>>

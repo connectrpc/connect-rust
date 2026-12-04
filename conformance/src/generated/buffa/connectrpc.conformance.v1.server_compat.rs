@@ -111,11 +111,26 @@ pub struct ServerCompatRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
     )]
     pub server_creds: ::buffa::MessageField<TLSCreds, ::buffa::Inline<TLSCreds>>,
-    /// The lower-case header names on the server's allow list for a client's
-    /// Leading-Metadata message. The server must configure its allow list
-    /// with exactly these names.
+    /// If true, the server must accept WebSocket streaming for the Connect
+    /// protocol, with the allow list in websocket_allowed_headers. If false,
+    /// the server must not accept WebSocket streaming.
     ///
-    /// This will always be empty unless protocol is PROTOCOL_CONNECT_WEBSOCKET.
+    /// This will always be false unless protocol is PROTOCOL_CONNECT and
+    /// http_version is HTTP_VERSION_1.
+    ///
+    /// Field 9: `use_websocket`
+    #[serde(
+        rename = "useWebsocket",
+        alias = "use_websocket",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub use_websocket: bool,
+    /// The server must configure its allow list for a client's
+    /// Leading-Metadata message with exactly these lower-case header names.
+    /// The list may be empty.
+    ///
+    /// This will always be empty if use_websocket is false.
     ///
     /// Field 8: `websocket_allowed_headers`
     #[serde(
@@ -140,6 +155,7 @@ impl ::core::fmt::Debug for ServerCompatRequest {
             .field("client_tls_cert", &self.client_tls_cert)
             .field("message_receive_limit", &self.message_receive_limit)
             .field("server_creds", &self.server_creds)
+            .field("use_websocket", &self.use_websocket)
             .field("websocket_allowed_headers", &self.websocket_allowed_headers)
             .finish()
     }
@@ -208,6 +224,9 @@ impl ::buffa::Message for ServerCompatRequest {
         for v in &self.websocket_allowed_headers {
             size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
         }
+        if self.use_websocket {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -249,6 +268,9 @@ impl ::buffa::Message for ServerCompatRequest {
         }
         for v in &self.websocket_allowed_headers {
             ::buffa::types::put_string_field(8u32, v, buf);
+        }
+        if self.use_websocket {
+            ::buffa::types::put_bool_field(9u32, self.use_websocket, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -324,6 +346,13 @@ impl ::buffa::Message for ServerCompatRequest {
                 )?;
                 self.websocket_allowed_headers.push(__elem);
             }
+            9u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.use_websocket = ::buffa::types::decode_bool(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -339,6 +368,7 @@ impl ::buffa::Message for ServerCompatRequest {
         self.message_receive_limit = 0u32;
         self.server_creds = ::buffa::MessageField::none();
         self.websocket_allowed_headers.clear();
+        self.use_websocket = false;
         self.__buffa_unknown_fields.clear();
     }
 }

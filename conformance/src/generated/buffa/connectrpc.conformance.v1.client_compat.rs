@@ -153,6 +153,19 @@ pub struct ClientCompatRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
     )]
     pub use_get_http_method: bool,
+    /// If protocol indicates Connect and stream type indicates client
+    /// stream or bidi stream, this instructs the client to use WebSocket
+    /// streaming when making the request. Request headers are then sent in
+    /// the client's M message, not in the HTTP headers of the handshake.
+    ///
+    /// Field 22: `use_websocket`
+    #[serde(
+        rename = "useWebsocket",
+        alias = "use_websocket",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub use_websocket: bool,
     /// Any request headers that should be sent as part of the request.
     /// These include only custom header metadata. Headers that are
     /// part of the relevant protocol (such as "content-type", etc) should
@@ -242,7 +255,7 @@ pub struct ClientCompatRequest {
     /// or respond with an error if the client receives a request where
     /// it is set.
     ///
-    /// It is the PROTOCOL_CONNECT_WEBSOCKET counterpart of raw_request. When
+    /// It is the counterpart of raw_request when use_websocket is set. When
     /// present, it defines the handshake and the WebSocket messages that will be
     /// sent instead of the ones the client would otherwise produce. The above
     /// group of fields must still be provided and valid so that the reference
@@ -279,6 +292,7 @@ impl ::core::fmt::Debug for ClientCompatRequest {
             .field("method", &self.method)
             .field("stream_type", &self.stream_type)
             .field("use_get_http_method", &self.use_get_http_method)
+            .field("use_websocket", &self.use_websocket)
             .field("request_headers", &self.request_headers)
             .field("request_messages", &self.request_messages)
             .field("timeout_ms", &self.timeout_ms)
@@ -460,6 +474,9 @@ impl ::buffa::Message for ClientCompatRequest {
                 += 2u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.use_websocket {
+            size += 2u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -577,6 +594,9 @@ impl ::buffa::Message for ClientCompatRequest {
                 buf,
             );
             self.raw_websocket_request.write_to(__cache, buf);
+        }
+        if self.use_websocket {
+            ::buffa::types::put_bool_field(22u32, self.use_websocket, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -782,6 +802,13 @@ impl ::buffa::Message for ClientCompatRequest {
                     ctx,
                 )?;
             }
+            22u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.use_websocket = ::buffa::types::decode_bool(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -811,6 +838,7 @@ impl ::buffa::Message for ClientCompatRequest {
         self.cancel = ::buffa::MessageField::none();
         self.raw_request = ::buffa::MessageField::none();
         self.raw_websocket_request = ::buffa::MessageField::none();
+        self.use_websocket = false;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -1608,7 +1636,7 @@ pub struct ClientResponseResult {
     )]
     pub feedback: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
     /// The following field is only set by the reference client, and only for
-    /// the PROTOCOL_CONNECT_WEBSOCKET protocol. It is the status code in the
+    /// requests that set use_websocket. It is the status code in the
     /// server's WebSocket Close frame. A connection that ended without a Close
     /// frame is reported as 1006, as RFC 6455 section 7.1.5 prescribes.
     /// If you are implementing a client-under-test, you should ignore this field
