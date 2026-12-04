@@ -717,6 +717,59 @@ impl EndStreamResponse {
     }
 }
 
+/// The JSON `EndStreamResponse` that ends a stream with `err`, the same
+/// payload a Connect streaming response carries in its END_STREAM envelope.
+#[cfg(feature = "websocket")]
+pub(crate) fn end_stream_error_json(err: &ConnectError) -> Bytes {
+    EndStreamResponse::error(err, err.trailers()).to_json()
+}
+
+#[cfg(feature = "websocket")]
+use crate::websocket::server::WebSocketDispatch;
+
+/// Without the `websocket` feature no request comes from a WebSocket
+/// session, so this type has no values.
+#[cfg(not(feature = "websocket"))]
+#[derive(Clone)]
+pub(crate) enum WebSocketDispatch {}
+
+#[cfg(not(feature = "websocket"))]
+impl WebSocketDispatch {
+    fn note(&self, _err: &ConnectError) {
+        match *self {}
+    }
+}
+
+/// The WebSocket session that synthesized this request, if one did.
+pub(crate) fn websocket_dispatch(extensions: &http::Extensions) -> Option<WebSocketDispatch> {
+    extensions.get::<WebSocketDispatch>().cloned()
+}
+
+/// Tell the WebSocket session behind `dispatch`, if any, about an error from
+/// the service or handler; it acts only on one reporting an undecodable
+/// request, which is a protocol error there.
+pub(crate) fn note_error(dispatch: Option<&WebSocketDispatch>, err: &ConnectError) {
+    if let Some(dispatch) = dispatch {
+        dispatch.note(err);
+    }
+}
+
+/// `stream`, telling the WebSocket session behind `dispatch` about an error
+/// that ends it.
+fn watch_ending_error(
+    stream: crate::EncodedStream,
+    dispatch: Option<WebSocketDispatch>,
+) -> crate::EncodedStream {
+    let Some(dispatch) = dispatch else {
+        return stream;
+    };
+    Box::pin(stream.inspect(move |item| {
+        if let Err(err) = item {
+            note_error(Some(&dispatch), err);
+        }
+    }))
+}
+
 /// Response headers that may never be carried from a propagated error
 /// onto this response. Three classes, none of which describe the response
 /// being built.
@@ -1360,6 +1413,8 @@ pub struct ConnectRpcService<D = Router> {
     /// Interceptor chain, outermost first. One pointer to clone per
     /// request regardless of chain length.
     interceptors: InterceptorChain,
+    #[cfg(feature = "websocket")]
+    websocket: Option<Arc<crate::websocket::WebSocketConfig>>,
 }
 
 // Manual Clone impl because `#[derive(Clone)]` would add a `D: Clone` bound,
@@ -1373,6 +1428,8 @@ impl<D> Clone for ConnectRpcService<D> {
             compression_policy: self.compression_policy,
             deadline_policy: self.deadline_policy.clone(),
             interceptors: self.interceptors.clone(),
+            #[cfg(feature = "websocket")]
+            websocket: self.websocket.clone(),
         }
     }
 }
@@ -1397,6 +1454,8 @@ impl<D: Dispatcher> ConnectRpcService<D> {
             compression_policy: CompressionPolicy::default(),
             deadline_policy: DeadlinePolicy::new(),
             interceptors: InterceptorChain::default(),
+            #[cfg(feature = "websocket")]
+            websocket: None,
         }
     }
 
@@ -1495,6 +1554,27 @@ impl<D: Dispatcher> ConnectRpcService<D> {
     pub fn with_interceptor_arc(mut self, interceptor: Arc<dyn Interceptor>) -> Self {
         self.interceptors.push(interceptor);
         self
+    }
+
+    /// Accept Connect over WebSocket on the client- and bidi-streaming
+    /// procedures, in addition to Connect, gRPC and gRPC-Web over HTTP.
+    ///
+    /// A request carrying `Connection: Upgrade` and `Upgrade: websocket` is
+    /// a WebSocket handshake; anything else is served as before. A later call
+    /// replaces the earlier config. See the
+    /// [`websocket`](crate::websocket) module for the protocol, the server
+    /// requirements, and where authentication belongs.
+    #[cfg(feature = "websocket")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+    #[must_use]
+    pub fn with_websocket(mut self, config: crate::websocket::WebSocketConfig) -> Self {
+        self.websocket = Some(Arc::new(config));
+        self
+    }
+
+    #[cfg(all(feature = "websocket", feature = "server"))]
+    pub(crate) fn websocket_enabled(&self) -> bool {
+        self.websocket.is_some()
     }
 
     /// Get the current limits configuration.
@@ -1604,6 +1684,21 @@ where
     }
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
+        #[cfg(feature = "websocket")]
+        if let Some(config) = &self.websocket
+            && websocket_dispatch(req.extensions()).is_none()
+        {
+            use crate::websocket::server::{Route, accept, route};
+            match route(config, &req) {
+                Route::Http => {}
+                Route::Respond(response) => return Box::pin(std::future::ready(Ok(*response))),
+                Route::Upgrade(procedure) => {
+                    let response = accept(self.clone(), Arc::clone(config), req, procedure);
+                    return Box::pin(std::future::ready(Ok(response)));
+                }
+            }
+        }
+
         let dispatcher = Arc::clone(&self.dispatcher);
         let limits = self.limits;
         let compression = Arc::clone(&self.compression);
@@ -2785,6 +2880,7 @@ where
     let deadline = metadata
         .timeout
         .and_then(|t| std::time::Instant::now().checked_add(t));
+    let websocket = websocket_dispatch(&extensions);
     let ctx = RequestContext::new(metadata.headers)
         .with_deadline(deadline)
         .with_extensions(extensions)
@@ -2828,6 +2924,7 @@ where
     let resp = match handler_result {
         Ok(result) => result,
         Err(e) => {
+            note_error(websocket.as_ref(), &e);
             return streaming_error_response(&e, protocol, codec_format);
         }
     };
@@ -3202,6 +3299,7 @@ where
     let deadline = metadata
         .timeout
         .and_then(|t| std::time::Instant::now().checked_add(t));
+    let websocket = websocket_dispatch(&extensions);
     let ctx = RequestContext::new(metadata.headers)
         .with_deadline(deadline)
         .with_extensions(extensions)
@@ -3246,6 +3344,7 @@ where
     let resp = match handler_result {
         Ok(result) => result,
         Err(e) => {
+            note_error(websocket.as_ref(), &e);
             return streaming_error_response(&e, protocol, codec_format);
         }
     };
@@ -3276,7 +3375,8 @@ where
     // stream starts; the wrapper arms a `tokio::time::sleep` from this so
     // the deadline does not shift relative to request arrival.
     let remaining = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
-    let resp_body = deadline_policy.enforce_on_response_stream(resp.body, remaining);
+    let resp_body = deadline_policy
+        .enforce_on_response_stream(watch_ending_error(resp.body, websocket), remaining);
     let body = StreamingResponseBody::new(
         resp_body,
         resp.trailers,
