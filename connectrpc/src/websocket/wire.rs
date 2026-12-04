@@ -691,8 +691,9 @@ pub(crate) const TIMEOUT_PARAM: &str = "connect-timeout-ms";
 pub(crate) const MAX_TIMEOUT_MILLIS: u64 = 9_999_999_999;
 
 /// Select the codec for a handshake (§4.3): the first offered token whose
-/// codec this server supports, skipping any it does not recognize. Returns
-/// the codec and the token exactly as offered, which the server echoes.
+/// codec this server supports, skipping any it does not recognize. Tokens
+/// are matched case-sensitively. Returns the codec and the token exactly as
+/// offered, which the server echoes.
 pub(crate) fn negotiate_subprotocol(headers: &HeaderMap) -> Option<(CodecFormat, HeaderValue)> {
     headers
         .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
@@ -704,9 +705,9 @@ pub(crate) fn negotiate_subprotocol(headers: &HeaderMap) -> Option<(CodecFormat,
 }
 
 fn supported_codec(token: &str) -> Option<CodecFormat> {
-    if token.eq_ignore_ascii_case(SUBPROTOCOL_PROTO) {
+    if token == SUBPROTOCOL_PROTO {
         Some(CodecFormat::Proto)
-    } else if cfg!(feature = "json") && token.eq_ignore_ascii_case(SUBPROTOCOL_JSON) {
+    } else if cfg!(feature = "json") && token == SUBPROTOCOL_JSON {
         Some(CodecFormat::Json)
     } else {
         None
@@ -1052,13 +1053,15 @@ mod tests {
                 HeaderValue::from_static("connectrpc.1+proto")
             ))
         );
+        // A token in another case is not the token.
+        assert_eq!(offer(&["CONNECTRPC.1+PROTO"]), None);
         #[cfg(feature = "json")]
         {
             assert_eq!(
-                offer(&["connectrpc.2+json, ConnectRPC.1+JSON"]),
+                offer(&["connectrpc.2+json, ConnectRPC.1+JSON, connectrpc.1+json"]),
                 Some((
                     CodecFormat::Json,
-                    HeaderValue::from_static("ConnectRPC.1+JSON")
+                    HeaderValue::from_static("connectrpc.1+json")
                 ))
             );
             assert_eq!(
