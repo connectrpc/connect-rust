@@ -2,7 +2,8 @@ kind: Fixed
 body: |-
     **`cargo test --doc` skips every code block in a service or method
     comment, including those in lists.** If a list item starts with a
-    code block, the docs now show its marker as text and the block below it.
+    fence, the docs now show the item's marker as text and the code block below
+    it. Indented code there becomes text.
     Each line of a fence in a list item is indented at least as far as the
     fence. A word with unusual punctuation is left out of a fence's info string,
     because rustdoc could miss an `ignore` next to it. Other comments come out
