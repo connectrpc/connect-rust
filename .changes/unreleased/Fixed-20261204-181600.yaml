@@ -1,0 +1,7 @@
+kind: Fixed
+body: |-
+    **`connectrpc-build` writes each path in the include file as an escaped
+    string literal**, and returns an error, before it writes a file, if a
+    package name breaks protobuf's grammar. protoc and buf reject such a name,
+    so this affects only a `descriptor_set` that was built in code or edited.
+time: 2026-12-04T18:16:00.000000000+00:00
