@@ -269,7 +269,7 @@ impl<T: ServerReflection> ::connectrpc::Dispatcher for ServerReflectionServer<T>
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path
@@ -315,7 +315,7 @@ impl<T: ServerReflection> ::connectrpc::Dispatcher for ServerReflectionServer<T>
                 ::std::boxed::Box::pin(async move {
                     let req_stream = ::connectrpc::dispatcher::codegen::decode_message_request_stream::<
                         crate::proto::grpc::reflection::v1alpha::ServerReflectionRequest,
-                    >(requests, format, ctx.decode_options().clone());
+                    >(requests);
                     let resp = svc.server_reflection_info(ctx, req_stream).await?;
                     ::std::result::Result::Ok(
                         resp

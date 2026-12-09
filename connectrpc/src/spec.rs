@@ -14,6 +14,7 @@
 //! `connect-go`, where `Spec` describes the method and `Peer` describes the
 //! connection.
 
+use crate::reflect::MessageType;
 use crate::router::MethodKind;
 
 /// The shape of an RPC: how many messages flow in each direction.
@@ -117,17 +118,21 @@ pub enum SpecOrigin {
 ///
 /// `Spec` is `Copy` and contains only `'static` data, so it can be stored
 /// and captured in closures with no allocation. `PartialEq` and `Hash`
-/// cover every field, including [`origin`](Spec::origin): the value a
-/// client-side interceptor sees is *not* `==` to the generated
+/// cover every public field, including [`origin`](Spec::origin): the value
+/// a client-side interceptor sees is *not* `==` to the generated
 /// `FOO_SERVICE_BAR_SPEC` constant (origin `Server`), and a `HashMap` keyed
 /// by the constants misses it. Compare method identity across sides with
-/// [`same_method`](Spec::same_method).
+/// [`same_method`](Spec::same_method). Neither `==` nor `same_method`
+/// compares the message types (see [`request_type`](Spec::request_type)).
+///
+/// `Spec` constants can't be `match` patterns. Match on
+/// [`procedure`](Spec::procedure) or use `same_method` instead.
 ///
 /// Construct one with [`Spec::server`] or [`Spec::client`]. The struct is
 /// `#[non_exhaustive]` so future fields can be added without a breaking
 /// change; destructure with a trailing `..`
 /// (e.g. `let Spec { procedure, stream_type, .. } = spec`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Spec {
     /// The fully-qualified procedure path, `"/package.Service/Method"`.
@@ -155,6 +160,40 @@ pub struct Spec {
     /// [`NoSideEffects`](IdempotencyLevel::NoSideEffects) — `Idempotent`
     /// methods are safe to retry but not GET-eligible.
     pub idempotency_level: IdempotencyLevel,
+    /// The request message type, if recorded with `with_request_type`.
+    request_type: Option<MessageType>,
+    /// The response message type, if recorded with `with_response_type`.
+    response_type: Option<MessageType>,
+}
+
+impl PartialEq for Spec {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for Spec {}
+
+impl std::hash::Hash for Spec {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
+}
+
+impl Spec {
+    /// The fields `Eq` and `Hash` compare. Destructured so that each new field
+    /// must be added here or explicitly skipped.
+    fn identity(&self) -> (&'static str, StreamType, SpecOrigin, IdempotencyLevel) {
+        let Self {
+            procedure,
+            stream_type,
+            origin,
+            idempotency_level,
+            request_type: _,
+            response_type: _,
+        } = *self;
+        (procedure, stream_type, origin, idempotency_level)
+    }
 }
 
 impl Spec {
@@ -179,6 +218,8 @@ impl Spec {
             stream_type,
             origin: SpecOrigin::Server,
             idempotency_level: IdempotencyLevel::Unknown,
+            request_type: None,
+            response_type: None,
         }
     }
 
@@ -213,6 +254,8 @@ impl Spec {
             stream_type,
             origin: SpecOrigin::Client,
             idempotency_level: IdempotencyLevel::Unknown,
+            request_type: None,
+            response_type: None,
         }
     }
 
@@ -238,11 +281,102 @@ impl Spec {
         self
     }
 
+    /// Record the method's request message type, so that interceptors can
+    /// read requests with `reflect_request` (`reflect` feature). Returns
+    /// `self` for chaining in `const` position.
+    #[must_use]
+    pub const fn with_request_type(mut self, request_type: MessageType) -> Self {
+        self.request_type = Some(request_type);
+        self
+    }
+
+    /// Record the method's response message type, so that interceptors can
+    /// read responses with `reflect_response` (`reflect` feature). Returns
+    /// `self` for chaining in `const` position.
+    #[must_use]
+    pub const fn with_response_type(mut self, response_type: MessageType) -> Self {
+        self.response_type = Some(response_type);
+        self
+    }
+
+    /// The request message type, if it was recorded with
+    /// [`with_request_type`](Spec::with_request_type).
+    #[must_use]
+    pub const fn request_type(&self) -> Option<MessageType> {
+        self.request_type
+    }
+
+    /// The response message type, if it was recorded with
+    /// [`with_response_type`](Spec::with_response_type).
+    #[must_use]
+    pub const fn response_type(&self) -> Option<MessageType> {
+        self.response_type
+    }
+
+    /// Decode `payload` as the method's request type and return its
+    /// reflection, for interceptors such as validators that read requests
+    /// without knowing their types. Call it on `UnaryRequest::payload` or on
+    /// each item of a request stream. A streaming interceptor can copy the
+    /// `Spec` from `RequestContext::spec` into its stream closure.
+    ///
+    /// Returns `None` if no request type was recorded. `connectrpc-build`
+    /// records the request types it generates with vtable reflection. For
+    /// other types, such as extern-mapped ones or `protoc-gen-connect-rust`
+    /// output, set the `reflect_all_message_types` codegen option. For a
+    /// hand-registered route, use
+    /// [`with_request_type`](Spec::with_request_type).
+    ///
+    /// The handler reuses the decoded view. An owned-message handler
+    /// converts it to the owned type, and the conversion does not count
+    /// against [`Limits`](crate::Limits)' element-memory budget. If the
+    /// handler keeps a `bytes::Bytes` field, the whole request buffer stays in
+    /// memory. Calling [`Payload::message`](crate::Payload::message) as well
+    /// keeps a second copy until the payload is dropped.
+    ///
+    /// # Errors
+    ///
+    /// - [`InvalidArgument`](crate::ErrorCode::InvalidArgument) if the
+    ///   payload doesn't decode as the request type.
+    /// - [`Internal`](crate::ErrorCode::Internal) if the payload was already
+    ///   viewed as a different type, or an interceptor replaced the request
+    ///   with a message that doesn't decode as the request type. Only
+    ///   buffa's default recursion limit applies when decoding a replacement.
+    #[cfg(feature = "reflect")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "reflect")))]
+    pub fn reflect_request<'a>(
+        &self,
+        payload: &'a crate::Payload,
+    ) -> Option<Result<crate::reflect::Reflected<'a>, crate::ConnectError>> {
+        let request_type = self.request_type?;
+        Some(request_type.reflect(payload, crate::reflect::Direction::Request))
+    }
+
+    /// Decode `payload` as the method's response type and return its
+    /// reflection, like [`reflect_request`](Spec::reflect_request). Call it
+    /// on `UnaryResponse::body` or on each item of a response stream.
+    ///
+    /// Decodes the encoded response again as a view. Only buffa's default
+    /// recursion limit applies to this decode.
+    ///
+    /// # Errors
+    ///
+    /// [`Internal`](crate::ErrorCode::Internal) if the payload doesn't decode
+    /// as the response type or was already viewed as a different type.
+    #[cfg(feature = "reflect")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "reflect")))]
+    pub fn reflect_response<'a>(
+        &self,
+        payload: &'a crate::Payload,
+    ) -> Option<Result<crate::reflect::Reflected<'a>, crate::ConnectError>> {
+        let response_type = self.response_type?;
+        Some(response_type.reflect(payload, crate::reflect::Direction::Response))
+    }
+
     /// Whether `self` and `other` name the same RPC method: compares
     /// [`procedure`](Spec::procedure) only, ignoring [`origin`](Spec::origin)
     /// (and the other fields, which are derived from the method).
     ///
-    /// `Spec` derives `PartialEq` over *all* fields, so the value a client
+    /// `Spec`'s `PartialEq` covers every public field, so the value a client
     /// interceptor sees (origin `Client`) is **not** `==` to the generated
     /// `FOO_SERVICE_BAR_SPEC` constant (origin `Server`). Use this when
     /// asking "is this the `Bar` method?" regardless of side:
@@ -317,6 +451,24 @@ pub(crate) const fn procedure_is_well_formed(procedure: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hash::BuildHasher;
+
+    #[test]
+    fn message_types_are_not_part_of_equality() {
+        use buffa_types::google::protobuf::Duration;
+
+        let plain = Spec::server("/pkg.Svc/Method", StreamType::Unary);
+        let typed = plain
+            .with_request_type(crate::reflect::MessageType::of::<Duration>())
+            .with_response_type(crate::reflect::MessageType::of::<Duration>());
+        assert_eq!(plain, typed);
+        let hasher = std::collections::hash_map::RandomState::new();
+        assert_eq!(hasher.hash_one(plain), hasher.hash_one(typed));
+        assert_ne!(
+            plain,
+            plain.with_idempotency_level(IdempotencyLevel::NoSideEffects)
+        );
+    }
 
     #[test]
     fn stream_type_round_trips_method_kind() {

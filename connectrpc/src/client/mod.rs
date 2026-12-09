@@ -145,7 +145,7 @@ mod sealed {
 ///
 /// Not to be confused with the server-side
 /// [`dispatcher::RequestStream`](crate::dispatcher::RequestStream), a boxed
-/// stream of raw request bytes.
+/// stream of request payloads.
 ///
 /// # Panics in `poll_next`
 ///

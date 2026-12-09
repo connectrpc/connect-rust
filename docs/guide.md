@@ -80,6 +80,7 @@ The runtime is feature-gated so you only pay for what you use:
 | `server-tls` | no | TLS for the built-in server |
 | `tls` | no | Convenience alias for both `server-tls` + `client-tls` |
 | `axum` | no | Axum integration (`Router::into_axum_service`, `Router::into_axum_router`) |
+| `reflect` | no | Message reflection for interceptors via buffa (`Spec::reflect_request`, `Spec::reflect_response`) — see [Reading messages without knowing their type](#reading-messages-without-knowing-their-type). For gRPC server reflection, use `connectrpc-reflection` instead |
 
 Common combinations:
 
@@ -1114,13 +1115,16 @@ assert_eq!(GREET_SERVICE_GREET_SPEC.origin, SpecOrigin::Server);
 The generated client passes the same constant to the runtime with its
 `origin` flipped, `GREET_SERVICE_GREET_SPEC.with_origin(SpecOrigin::Client)`,
 so that is the value a client-side interceptor observes. Because `Spec`'s
-`PartialEq` covers every field, that value is **not** `==` to the constant;
-an interceptor that runs on both sides and asks "is this the `Greet`
-method?" should use `spec.same_method(GREET_SERVICE_GREET_SPEC)` (or
+`PartialEq` covers every public field, that value is **not** `==` to the
+constant; an interceptor that runs on both sides and asks "is this the
+`Greet` method?" should use `spec.same_method(GREET_SERVICE_GREET_SPEC)` (or
 compare `procedure`), which ignores `origin`. The low-level
 `connectrpc::client::call_*` entry points take a `Spec` for the same
 reason; see the `call_unary` and `Spec::client` rustdoc for hand-written
 and dynamic callers.
+
+`Spec` constants can't be used as `match` patterns. Match on `procedure` or
+use `same_method` instead.
 
 > **Both dispatch paths populate `ctx.spec()`.** A code-generated
 > `FooServiceServer<T>` always supplies a `Spec`. The dynamic `Router`
@@ -1208,8 +1212,7 @@ response:  A ← B ← handler
 ```
 
 A service with no interceptors registered pays one `is_empty()` branch
-on the dispatch path — no per-request allocation, no `Payload`
-construction, no `Box`ing.
+on the dispatch path, with no allocation.
 
 To share one interceptor instance across several `ConnectRpcService`s
 (an authorization interceptor whose policy cache or rate-limit counter
@@ -1244,6 +1247,101 @@ async fn intercept_unary(
     next.run(req).await
 }
 ```
+
+### Reading messages without knowing their type
+
+An interceptor that covers many methods, such as a validator, can't name
+each request type. With the `reflect` feature,
+`ctx.reflect_request(&payload)` decodes the request as the method's type
+and returns a buffa reflection handle:
+
+```rust,ignore
+async fn intercept_unary(
+    &self,
+    req: UnaryRequest,
+    next: Next<'_>,
+) -> Result<UnaryResponse, ConnectError> {
+    if let Some(message) = req.ctx.reflect_request(&req.payload) {
+        // `message?` is a `connectrpc::reflect::Reflected`, which can be held
+        // across an `.await`.
+        self.check(message?)?;
+    }
+    next.run(req).await
+}
+```
+
+`ctx.reflect_request` calls the method of the same name on the method's
+`Spec`, which also has `reflect_response`. `next.run` consumes the context,
+so to read the response in `UnaryResponse::body`, copy the `Spec` with
+`req.ctx.spec()` before calling `next.run` and call `reflect_response` on it.
+For a streaming method, move the `Spec` into the stream's closure and call
+`reflect_request` on each inbound item, or `reflect_response` on each
+outbound one:
+
+```rust,ignore
+async fn intercept_streaming(
+    &self,
+    req: StreamRequest,
+    inbound: PayloadStream,
+    next: NextStream<'_>,
+) -> Result<StreamResponse, ConnectError> {
+    let spec = req.ctx.spec();
+    let inbound = inbound.map(move |payload| {
+        let payload = payload?;
+        if let Some(message) = spec.and_then(|spec| spec.reflect_request(&payload)) {
+            check(message?)?;
+        }
+        Ok(payload)
+    });
+    next.run(req, Box::pin(inbound)).await
+}
+```
+
+The types come from the method's [`Spec`](#static-method-metadata-spec).
+`connectrpc-build` records them on the generated `*_SPEC` constants for
+message types generated with buffa's vtable reflection, behind the same crate
+feature as that reflection if it has one. Enable vtable reflection in
+`build.rs`:
+
+```rust
+// build.rs
+fn main() {
+    connectrpc_build::Config::new()
+        .reflect_mode(connectrpc_build::ReflectMode::VTable)
+        .files(&["proto/greet.proto"])
+        .includes(&["proto/"])
+        .include_file("_connectrpc.rs")
+        .compile()
+        .unwrap();
+}
+```
+
+The generated reflection code uses the `buffa_descriptor` crate, so add it
+alongside the `reflect` feature:
+
+```toml
+[dependencies]
+connectrpc = { version = "0.9", features = ["server", "reflect"] }
+buffa-descriptor = { version = "0.9", features = ["reflect"] }
+```
+
+For other types, such as extern-mapped ones or `protoc-gen-connect-rust`
+output, pass the `reflect_all_message_types` plugin option (or
+`connectrpc-build`'s `.reflect_all_message_types(true)`). For a route registered
+without generated code, pass `Router::with_spec` a `Spec` built with
+`Spec::with_request_type` and `with_response_type`. Its idempotency level must
+match the registration (debug builds check this). A custom `Dispatcher`
+should return a `MethodDescriptor` built with `with_spec` from `lookup`.
+
+`reflect_request` and `reflect_response` return `None` when there is no
+`Spec` or it has no message type. An interceptor that ignores `None` does not
+check those RPCs. Use `Spec::request_type` to find them ahead of time. To
+unit-test an interceptor, build its context with `RequestContext::with_spec`.
+
+Reading a request this way does not decode it a second time: view handlers
+reuse the interceptor's view, and owned-message handlers convert it. A JSON
+request is converted to protobuf before the view is decoded. Reading a
+response decodes it again.
 
 ### Short-circuiting and re-running
 

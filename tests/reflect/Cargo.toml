@@ -1,0 +1,31 @@
+[package]
+name = "reflect-test"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+connectrpc = { path = "../../connectrpc" }
+
+# Protobuf, for the generated code
+buffa = { workspace = true }
+buffa-descriptor = { workspace = true }
+buffa-types = { workspace = true }
+serde = { workspace = true }
+
+[build-dependencies]
+connectrpc-build = { path = "../../connectrpc-build" }
+
+[dev-dependencies]
+connectrpc = { path = "../../connectrpc", features = ["reflect", "__decode-count"] }
+bytes = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower = { workspace = true }
+
+[lints]
+workspace = true

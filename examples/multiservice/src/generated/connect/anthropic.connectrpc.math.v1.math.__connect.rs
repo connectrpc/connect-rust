@@ -266,18 +266,14 @@ impl<T: MathService> ::connectrpc::Dispatcher for MathServiceServer<T> {
             "Add" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::anthropic::connectrpc::math::v1::AddRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::anthropic::connectrpc::math::v1::__buffa::view::AddRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::anthropic::connectrpc::math::v1::__buffa::view::AddRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::anthropic::connectrpc::math::v1::AddRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.add(ctx, req)
                         .await?
                         .encode::<
@@ -292,7 +288,7 @@ impl<T: MathService> ::connectrpc::Dispatcher for MathServiceServer<T> {
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path

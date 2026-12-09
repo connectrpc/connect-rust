@@ -46,6 +46,7 @@ use buffa::Message;
 use buffa_codegen::generated::descriptor::FileDescriptorSet;
 use connectrpc_codegen::codegen::{self, Options};
 
+pub use buffa_codegen::ReflectMode;
 pub use connectrpc_codegen::codegen::CodeGenConfig;
 pub use connectrpc_codegen::codegen::EncodableImpls;
 
@@ -191,6 +192,23 @@ impl Config {
         self
     }
 
+    /// Set the buffa reflection mode for generated messages (default:
+    /// [`ReflectMode::Off`]).
+    ///
+    /// With [`ReflectMode::VTable`], the generated `*_SPEC` constants also
+    /// record the request and response types this build generates, so
+    /// interceptors can read them with `reflect_request` and
+    /// `reflect_response`. [`ReflectMode::Bridge`] does not record them. To
+    /// also record extern-mapped types, such as the well-known types, set
+    /// [`Config::reflect_all_message_types`]. See
+    /// [`CodeGenConfig::generate_reflection`] and
+    /// [`CodeGenConfig::generate_reflection_vtable`].
+    #[must_use]
+    pub fn reflect_mode(mut self, mode: ReflectMode) -> Self {
+        mode.apply(&mut self.options.buffa);
+        self
+    }
+
     /// Prefix every generated `FooClient<T>` struct and its `impl` block
     /// with `#[cfg(feature = "client")]` (default: `false`). Use
     /// [`Config::client_feature_name`] to gate on a feature other than
@@ -247,6 +265,20 @@ impl Config {
     pub fn client_feature_name(mut self, feature: impl Into<String>) -> Self {
         self.options.gate_client_feature = true;
         self.options.client_feature_name = feature.into();
+        self
+    }
+
+    /// Record every method's request and response types, including ones
+    /// generated elsewhere, so interceptors can read them with
+    /// `reflect_request` and `reflect_response` (default: `false`).
+    ///
+    /// Every request and response type's view must then implement buffa's
+    /// `ReflectMessage`. Mirrors the plugin's `reflect_all_message_types`
+    /// option; see
+    /// [`connectrpc_codegen::codegen::Options::reflect_all_message_types`].
+    #[must_use]
+    pub fn reflect_all_message_types(mut self, enabled: bool) -> Self {
+        self.options.reflect_all_message_types = enabled;
         self
     }
 
@@ -859,18 +891,22 @@ mod tests {
             .strict_utf8_mapping(true)
             .generate_json(false)
             .emit_register_fn(false)
+            .reflect_mode(ReflectMode::VTable)
             .gate_client_feature(true)
             .client_feature_name("grpc-client")
             .encodable_impls(EncodableImpls::AllMessages)
+            .reflect_all_message_types(true)
             .include_file("_inc.rs");
         assert_eq!(cfg.files.len(), 2);
         assert_eq!(cfg.includes.len(), 1);
         assert!(cfg.options.buffa.strict_utf8_mapping);
         assert!(!cfg.options.buffa.generate_json);
         assert!(!cfg.options.buffa.emit_register_fn);
+        assert!(cfg.options.buffa.generate_reflection_vtable);
         assert!(cfg.options.gate_client_feature);
         assert_eq!(cfg.options.client_feature_name, "grpc-client");
         assert_eq!(cfg.options.encodable_impls, EncodableImpls::AllMessages);
+        assert!(cfg.options.reflect_all_message_types);
         assert_eq!(cfg.include_file.as_deref(), Some("_inc.rs"));
     }
 
@@ -891,6 +927,7 @@ mod tests {
         assert!(!cfg.options.buffa.strict_utf8_mapping);
         assert!(cfg.options.buffa.generate_json);
         assert!(cfg.options.buffa.emit_register_fn);
+        assert!(!cfg.options.buffa.generate_reflection);
         // `gate_client_feature` defaults off — build.rs consumers don't
         // have to declare a `client` Cargo feature unless they opt in.
         assert!(!cfg.options.gate_client_feature);
@@ -899,6 +936,10 @@ mod tests {
         // RPC output types only unless the crate opts in as a shared
         // proto crate.
         assert_eq!(cfg.options.encodable_impls, EncodableImpls::Outputs);
+        // `reflect_all_message_types` defaults off — only types this build
+        // generates with vtable reflection are recorded on the `*_SPEC`
+        // constants.
+        assert!(!cfg.options.reflect_all_message_types);
         assert!(cfg.emit_rerun_directives);
         assert!(matches!(cfg.descriptor_source, DescriptorSource::Protoc));
     }
@@ -1081,6 +1122,14 @@ service NoteService {
     fn config_emit_rerun_directives_toggle() {
         let cfg = Config::new().emit_rerun_directives(false);
         assert!(!cfg.emit_rerun_directives);
+    }
+
+    #[test]
+    fn config_reflect_mode_keeps_the_other_defaults() {
+        let cfg = Config::new().reflect_mode(ReflectMode::VTable);
+        assert!(cfg.options.buffa.generate_reflection);
+        assert!(cfg.options.buffa.generate_reflection_vtable);
+        assert!(cfg.options.buffa.generate_json);
     }
 
     #[test]

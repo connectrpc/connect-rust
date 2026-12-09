@@ -364,6 +364,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b15b05c8418f1e200e406e5b19df97400dffa833e2450e4392c506896cbc97ac"
 dependencies = [
  "buffa",
+ "buffa-descriptor",
  "bytes",
  "jiff",
  "serde",
@@ -531,6 +532,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "buffa",
+ "buffa-descriptor",
  "buffa-types",
  "bytes",
  "flate2",
@@ -2279,6 +2281,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags 2.13.1",
+]
+
+[[package]]
+name = "reflect-test"
+version = "0.1.0"
+dependencies = [
+ "buffa",
+ "buffa-descriptor",
+ "buffa-types",
+ "bytes",
+ "connectrpc",
+ "connectrpc-build",
+ "futures",
+ "http",
+ "http-body-util",
+ "serde",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

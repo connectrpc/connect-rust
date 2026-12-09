@@ -83,7 +83,9 @@ impl RequestContext {
         }
     }
 
-    /// Set the decode limits applied to this request's message.
+    /// Set the decode limits the service copies onto each request
+    /// [`Payload`](crate::Payload). Changing them after the payload is built
+    /// has no effect on it.
     #[doc(hidden)] // set by the service from its configured `Limits`
     #[must_use]
     pub fn with_decode_options(mut self, options: buffa::DecodeOptions) -> Self {
@@ -91,8 +93,10 @@ impl RequestContext {
         self
     }
 
-    /// The decode limits applied to this request's message.
-    #[doc(hidden)] // read by generated dispatch
+    /// The decode limits the service copies onto each request
+    /// [`Payload`](crate::Payload), from its configured
+    /// [`Limits`](crate::Limits). A context built with
+    /// [`RequestContext::new`] has buffa's defaults.
     #[must_use]
     pub fn decode_options(&self) -> &buffa::DecodeOptions {
         &self.decode_options
@@ -241,6 +245,28 @@ impl RequestContext {
     /// procedure path.
     pub fn spec(&self) -> Option<crate::spec::Spec> {
         self.spec
+    }
+
+    /// [`Spec::reflect_request`](crate::Spec::reflect_request) for this
+    /// method's [`spec`](Self::spec). Returns `None` if there is no `Spec`.
+    #[cfg(feature = "reflect")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "reflect")))]
+    pub fn reflect_request<'a>(
+        &self,
+        payload: &'a crate::Payload,
+    ) -> Option<Result<crate::reflect::Reflected<'a>, ConnectError>> {
+        self.spec?.reflect_request(payload)
+    }
+
+    /// [`Spec::reflect_response`](crate::Spec::reflect_response) for this
+    /// method's [`spec`](Self::spec). Returns `None` if there is no `Spec`.
+    #[cfg(feature = "reflect")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "reflect")))]
+    pub fn reflect_response<'a>(
+        &self,
+        payload: &'a crate::Payload,
+    ) -> Option<Result<crate::reflect::Reflected<'a>, ConnectError>> {
+        self.spec?.reflect_response(payload)
     }
 
     /// The wire protocol negotiated for this request, when known.

@@ -46,30 +46,13 @@ use crate::response::{
 /// limit to raise. Every other variant is a malformed request, where naming
 /// a limit would misdirect. `DecodeError` is `#[non_exhaustive]`, hence the
 /// catch-all arm.
-fn decode_request_error(e: &buffa::DecodeError) -> ConnectError {
+pub(crate) fn decode_request_error(e: &buffa::DecodeError) -> ConnectError {
     match e {
         buffa::DecodeError::ElementMemoryLimitExceeded => ConnectError::invalid_argument(format!(
             "failed to decode proto request: {e}; if this peer is trusted, \
              raise the limit with Limits::with_element_memory_limit"
         )),
         _ => ConnectError::invalid_argument(format!("failed to decode proto request: {e}")),
-    }
-}
-
-/// Decode a request message from bytes using the specified codec format.
-pub(crate) fn decode_request<Req>(
-    request: &Bytes,
-    format: CodecFormat,
-    options: &buffa::DecodeOptions,
-) -> Result<Req, ConnectError>
-where
-    Req: Message + JsonDeserialize,
-{
-    match format {
-        CodecFormat::Proto => options
-            .decode_from_slice(&request[..])
-            .map_err(|e| decode_request_error(&e)),
-        CodecFormat::Json => decode_json(&request[..]),
     }
 }
 
@@ -106,9 +89,9 @@ where
 /// Type-erased unary handler for use in the router.
 pub(crate) trait ErasedHandler: Send + Sync {
     /// Handle a request, decoding the [`Payload`] to the concrete request
-    /// type. Owned-message handlers should call [`Payload::take_message`]
-    /// to reuse a decode an interceptor may already have cached; view
-    /// handlers should call [`Payload::encoded`] for the wire bytes.
+    /// type. Owned-message handlers call [`Payload::take_message`] and view
+    /// handlers call `Payload::take_view` to reuse a decode an interceptor
+    /// may have cached.
     fn call_erased(
         &self,
         ctx: RequestContext,
@@ -127,33 +110,33 @@ pub(crate) type StreamingHandlerResult =
 
 /// Type-erased server-streaming handler for use in the router.
 pub(crate) trait ErasedStreamingHandler: Send + Sync {
-    /// Handle a streaming request with raw bytes and specified codec format.
+    /// Handle a server-streaming request in the specified codec format.
     fn call_erased(
         &self,
         ctx: RequestContext,
-        request: Bytes,
+        request: crate::Payload,
         format: CodecFormat,
     ) -> StreamingHandlerResult;
 }
 
 /// Type-erased client-streaming handler for use in the router.
 pub(crate) trait ErasedClientStreamingHandler: Send + Sync {
-    /// Handle a client streaming request with a stream of raw message bytes.
+    /// Handle a client streaming request with a stream of message payloads.
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> BoxFuture<'static, Result<EncodedResponse, ConnectError>>;
 }
 
 /// Type-erased bidi-streaming handler for use in the router.
 pub(crate) trait ErasedBidiStreamingHandler: Send + Sync {
-    /// Handle a bidi streaming request with a stream of raw message bytes.
+    /// Handle a bidi streaming request with a stream of message payloads.
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> StreamingHandlerResult;
 }
@@ -411,12 +394,12 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        request: Bytes,
+        request: crate::Payload,
         format: CodecFormat,
     ) -> StreamingHandlerResult {
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            let req: Req = decode_request(&request, format, ctx.decode_options())?;
+            let req: Req = request.take_request_message()?;
             let resp = handler.call(ctx, req).await?;
             Ok(resp.map_body(|s| encode_body_stream(s, format)))
         })
@@ -523,19 +506,15 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> BoxFuture<'static, Result<EncodedResponse, ConnectError>> {
         use futures::StreamExt as _;
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            // The stream outlives this frame, so it owns its limits rather
-            // than borrowing them from `ctx`, which is moved into the call.
-            let options = ctx.decode_options().clone();
-            let request_stream: ServiceStream<Req> =
-                Box::pin(requests.map(move |result| {
-                    result.and_then(|raw| decode_request(&raw, format, &options))
-                }));
+            let request_stream: ServiceStream<Req> = Box::pin(
+                requests.map(|result| result.and_then(crate::Payload::take_request_message)),
+            );
             handler
                 .call(ctx, request_stream)
                 .await?
@@ -652,19 +631,15 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> StreamingHandlerResult {
         use futures::StreamExt as _;
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            // The stream outlives this frame, so it owns its limits rather
-            // than borrowing them from `ctx`, which is moved into the call.
-            let options = ctx.decode_options().clone();
-            let request_stream: ServiceStream<Req> =
-                Box::pin(requests.map(move |result| {
-                    result.and_then(|raw| decode_request(&raw, format, &options))
-                }));
+            let request_stream: ServiceStream<Req> = Box::pin(
+                requests.map(|result| result.and_then(crate::Payload::take_request_message)),
+            );
             let resp = handler.call(ctx, request_stream).await?;
             Ok(resp.map_body(|s| encode_body_stream(s, format)))
         })
@@ -698,18 +673,17 @@ where
 ///
 /// For proto-encoded requests this is a pass-through of the input `Bytes`.
 /// For JSON-encoded requests the body is deserialized to the owned message
-/// and re-encoded to proto bytes. The returned buffer is what a request
-/// view borrows from — in the generated unary dispatch glue the dispatcher
-/// keeps it alive for the duration of the handler call, so a scoped view's
-/// borrows are tied to the call frame; on the streaming and Router paths it
-/// backs an [`OwnedView`].
+/// and re-encoded to proto bytes. The returned buffer backs the request's
+/// [`OwnedView`].
 ///
 /// # Errors
 ///
 /// Returns `ConnectError::invalid_argument` if the JSON body cannot be
 /// deserialized into the request message.
-#[doc(hidden)] // exposed only for dispatcher::codegen (generated code)
-pub fn request_proto_bytes<Req>(request: Bytes, format: CodecFormat) -> Result<Bytes, ConnectError>
+pub(crate) fn request_proto_bytes<Req>(
+    request: Bytes,
+    format: CodecFormat,
+) -> Result<Bytes, ConnectError>
 where
     Req: Message + JsonDeserialize,
 {
@@ -720,34 +694,6 @@ where
             Ok(Bytes::from(owned.encode_to_vec()))
         }
     }
-}
-
-/// Decode a scoped (borrowed) request view from normalized proto bytes.
-///
-/// Companion to [`request_proto_bytes`]: the generated dispatch glue
-/// keeps the returned view's backing buffer alive across the handler call,
-/// so the view's borrows are tied to the call frame rather than promoted to
-/// a synthetic `'static`.
-///
-/// `options` carries the service's configured decode limits; see
-/// [`Limits`](crate::Limits).
-///
-/// # Errors
-///
-/// Returns `ConnectError::invalid_argument` if the bytes exceed one of
-/// `options`' limits, or if the bytes are not a valid
-/// encoding of the request message.
-#[doc(hidden)] // exposed only for dispatcher::codegen (generated code)
-pub fn decode_borrowed_request_view<'a, ReqView>(
-    body: &'a [u8],
-    options: &buffa::DecodeOptions,
-) -> Result<ReqView, ConnectError>
-where
-    ReqView: MessageView<'a>,
-{
-    options
-        .decode_view(body)
-        .map_err(|e| decode_request_error(&e))
 }
 
 /// Trait for unary RPC handlers using zero-copy request views.
@@ -852,12 +798,9 @@ where
     ) -> BoxFuture<'static, Result<EncodedResponse, ConnectError>> {
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            // The cache stores owned messages, not views, so it can't help
-            // here. `encoded()` is the wire bytes — a cheap `Bytes` clone
-            // unless an interceptor replaced the body, in which case it
-            // re-encodes the replacement.
-            let req =
-                decode_request_view::<ReqView>(request.encoded()?, format, ctx.decode_options())?;
+            // Reuses the view an interceptor decoded with
+            // `RequestContext::reflect_request`, if any.
+            let req = request.take_view::<ReqView>()?;
             handler.call(ctx, req, format).await
         })
     }
@@ -968,12 +911,12 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        request: Bytes,
+        request: crate::Payload,
         format: CodecFormat,
     ) -> StreamingHandlerResult {
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            let req = decode_request_view::<ReqView>(request, format, ctx.decode_options())?;
+            let req = request.take_view::<ReqView>()?;
             let resp = handler.call(ctx, req).await?;
             Ok(resp.map_body(|s| encode_body_stream(s, format)))
         })
@@ -1076,19 +1019,15 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> BoxFuture<'static, Result<EncodedResponse, ConnectError>> {
         use futures::StreamExt as _;
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            // The stream outlives this frame, so it owns its limits rather
-            // than borrowing them from `ctx`, which is moved into the call.
-            let options = ctx.decode_options().clone();
-            let request_stream: ServiceStream<OwnedView<ReqView>> =
-                Box::pin(requests.map(move |result| {
-                    result.and_then(|raw| decode_request_view::<ReqView>(raw, format, &options))
-                }));
+            let request_stream: ServiceStream<OwnedView<ReqView>> = Box::pin(
+                requests.map(|result| result.and_then(crate::Payload::take_view::<ReqView>)),
+            );
             handler.call(ctx, request_stream, format).await
         })
     }
@@ -1199,19 +1138,15 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> StreamingHandlerResult {
         use futures::StreamExt as _;
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            // The stream outlives this frame, so it owns its limits rather
-            // than borrowing them from `ctx`, which is moved into the call.
-            let options = ctx.decode_options().clone();
-            let request_stream: ServiceStream<OwnedView<ReqView>> =
-                Box::pin(requests.map(move |result| {
-                    result.and_then(|raw| decode_request_view::<ReqView>(raw, format, &options))
-                }));
+            let request_stream: ServiceStream<OwnedView<ReqView>> = Box::pin(
+                requests.map(|result| result.and_then(crate::Payload::take_view::<ReqView>)),
+            );
             let resp = handler.call(ctx, request_stream).await?;
             Ok(resp.map_body(|s| encode_body_stream(s, format)))
         })
@@ -1224,49 +1159,6 @@ mod tests {
     use crate::test_budget::elements_over_default_budget;
     use buffa_types::google::protobuf::__buffa::view::StringValueView;
     use buffa_types::google::protobuf::StringValue;
-
-    #[test]
-    fn test_decode_request_proto() {
-        let msg = StringValue::from("hello");
-        let encoded = Bytes::from(msg.encode_to_vec());
-        let decoded: StringValue =
-            decode_request(&encoded, CodecFormat::Proto, &buffa::DecodeOptions::new()).unwrap();
-        assert_eq!(decoded.value, "hello");
-    }
-
-    #[cfg(feature = "json")]
-    #[test]
-    fn test_decode_request_json() {
-        let encoded = Bytes::from_static(b"\"world\"");
-        let decoded: StringValue =
-            decode_request(&encoded, CodecFormat::Json, &buffa::DecodeOptions::new()).unwrap();
-        assert_eq!(decoded.value, "world");
-    }
-
-    #[test]
-    fn test_decode_request_proto_invalid() {
-        let garbage = Bytes::from_static(&[0xFF, 0xFF, 0xFF]);
-        let err = decode_request::<StringValue>(
-            &garbage,
-            CodecFormat::Proto,
-            &buffa::DecodeOptions::new(),
-        )
-        .unwrap_err();
-        assert_eq!(err.code, crate::error::ErrorCode::InvalidArgument);
-    }
-
-    #[cfg(feature = "json")]
-    #[test]
-    fn test_decode_request_json_invalid() {
-        let garbage = Bytes::from_static(b"not json");
-        let err = decode_request::<StringValue>(
-            &garbage,
-            CodecFormat::Json,
-            &buffa::DecodeOptions::new(),
-        )
-        .unwrap_err();
-        assert_eq!(err.code, crate::error::ErrorCode::InvalidArgument);
-    }
 
     #[test]
     fn overflow_payload_is_invalid_argument_at_decode_boundary() {
@@ -1310,20 +1202,10 @@ mod tests {
         assert_eq!(view.reborrow().value, "json-view");
     }
 
-    // Proto-only build: the JSON request-decode arms (`decode_request` and
-    // `request_proto_bytes`, the latter reached via `decode_request_view`)
-    // are compiled out and report `Unimplemented`; proto decoding is
-    // unaffected (covered by the `*_proto` tests above).
-
-    #[cfg(not(feature = "json"))]
-    #[test]
-    fn decode_request_json_is_unimplemented_without_feature() {
-        let body = Bytes::from_static(b"\"world\"");
-        let err =
-            decode_request::<StringValue>(&body, CodecFormat::Json, &buffa::DecodeOptions::new())
-                .unwrap_err();
-        assert_eq!(err.code, crate::error::ErrorCode::Unimplemented);
-    }
+    // Proto-only build: the JSON request-decode arm (`request_proto_bytes`,
+    // reached via `decode_request_view`) is compiled out and reports
+    // `Unimplemented`; proto decoding is unaffected (covered by the `*_proto`
+    // tests above).
 
     #[cfg(not(feature = "json"))]
     #[test]
@@ -1496,11 +1378,10 @@ mod tests {
         assert_handler::<_, StringValue, StringValue, PreEncoded<StringValue>>(&pre);
     }
 
-    /// Owned-message handlers decode through `Payload`/`decode_request`
-    /// rather than the view helpers, so they read their budget from the
-    /// `DecodeOptions` carried on `Payload`. That is easy to leave
-    /// unattached, which silently falls back to buffa's defaults, so both
-    /// owned entry points are pinned here.
+    /// Owned-message handlers read their budget from the `DecodeOptions`
+    /// carried on `Payload`, which falls back to buffa's defaults if left
+    /// unattached. Covers both owned entry points, `Payload::take_message`
+    /// and `Payload::take_request_message`.
     #[test]
     fn owned_message_decoding_honours_the_configured_limit() {
         use buffa_types::google::protobuf::{ListValue, Value};
@@ -1514,19 +1395,18 @@ mod tests {
         let encoded = Bytes::from(buffa::Message::encode_to_vec(&list));
         let raised = crate::Limits::default().with_element_memory_limit(usize::MAX);
 
-        // `decode_request`, used by the owned-message streaming wrappers.
+        // `Payload::take_request_message`, used by the owned-message
+        // streaming wrappers.
+        let payload = crate::Payload::new(encoded.clone(), CodecFormat::Proto)
+            .with_decode_options(crate::Limits::default().decode_options());
         assert!(
-            decode_request::<ListValue>(
-                &encoded,
-                CodecFormat::Proto,
-                &crate::Limits::default().decode_options()
-            )
-            .is_err(),
+            payload.take_request_message::<ListValue>().is_err(),
             "the default budget must still reject"
         );
-        let decoded: ListValue =
-            decode_request(&encoded, CodecFormat::Proto, &raised.decode_options())
-                .expect("raised budget must admit");
+        let decoded: ListValue = crate::Payload::new(encoded.clone(), CodecFormat::Proto)
+            .with_decode_options(raised.decode_options())
+            .take_request_message()
+            .expect("raised budget must admit");
         assert_eq!(decoded.values.len(), n);
 
         // `Payload::take_message`, used by the owned-message unary wrapper.
@@ -1559,8 +1439,9 @@ mod tests {
             ..Default::default()
         };
         let encoded = Bytes::from(buffa::Message::encode_to_vec(&list));
-        let err = decode_borrowed_request_view::<ListValueView<'_>>(
-            &encoded,
+        let err = decode_request_view::<ListValueView<'static>>(
+            encoded,
+            CodecFormat::Proto,
             &crate::Limits::default().decode_options(),
         )
         .expect_err("over budget");
@@ -1570,11 +1451,32 @@ mod tests {
             "the budget rejection must name the knob, got {message:?}"
         );
 
+        // The owned streaming path also names the limit.
+        let owned = ListValue {
+            values: (0..elements_over_default_budget::<Value>())
+                .map(|_| Value::default())
+                .collect(),
+            ..Default::default()
+        };
+        let err = crate::Payload::new(
+            Bytes::from(buffa::Message::encode_to_vec(&owned)),
+            CodecFormat::Proto,
+        )
+        .with_decode_options(crate::Limits::default().decode_options())
+        .take_request_message::<ListValue>()
+        .expect_err("over budget");
+        let message = err.message.unwrap_or_default();
+        assert!(
+            message.contains("element_memory_limit"),
+            "the owned budget rejection must name the knob, got {message:?}"
+        );
+
         // A malformed request must NOT suggest raising a limit — that would
         // send an operator chasing a setting that cannot help.
         let garbage = Bytes::from_static(&[0xFF, 0xFF, 0xFF]);
-        let err = decode_borrowed_request_view::<ListValueView<'_>>(
-            &garbage,
+        let err = decode_request_view::<ListValueView<'static>>(
+            garbage,
+            CodecFormat::Proto,
             &crate::Limits::default().decode_options(),
         )
         .expect_err("malformed");
@@ -1604,16 +1506,22 @@ mod tests {
         let encoded = Bytes::from(buffa::Message::encode_to_vec(&list));
 
         let defaults = crate::Limits::default();
-        let err =
-            decode_borrowed_request_view::<ListValueView<'_>>(&encoded, &defaults.decode_options())
-                .expect_err("the fixture must exceed the default element-memory budget");
+        let err = decode_request_view::<ListValueView<'static>>(
+            encoded.clone(),
+            CodecFormat::Proto,
+            &defaults.decode_options(),
+        )
+        .expect_err("the fixture must exceed the default element-memory budget");
         assert_eq!(err.code, crate::error::ErrorCode::InvalidArgument);
 
         let raised = crate::Limits::default().with_element_memory_limit(usize::MAX);
-        let view =
-            decode_borrowed_request_view::<ListValueView<'_>>(&encoded, &raised.decode_options())
-                .expect("raising the limit must admit the same bytes");
-        assert_eq!(view.values.len(), n);
+        let view = decode_request_view::<ListValueView<'static>>(
+            encoded,
+            CodecFormat::Proto,
+            &raised.decode_options(),
+        )
+        .expect("raising the limit must admit the same bytes");
+        assert_eq!(view.reborrow().values.len(), n);
     }
 
     /// `unlimited()` must lift the decode budget too — a caller who asks for

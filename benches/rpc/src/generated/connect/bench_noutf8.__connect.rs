@@ -262,18 +262,14 @@ impl<T: LogIngestService> ::connectrpc::Dispatcher for LogIngestServiceServer<T>
             "Ingest" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::bench::noutf8::v1::LogRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::bench::noutf8::v1::__buffa::view::LogRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::bench::noutf8::v1::__buffa::view::LogRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::bench::noutf8::v1::LogRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.ingest(ctx, req)
                         .await?
                         .encode::<
@@ -288,7 +284,7 @@ impl<T: LogIngestService> ::connectrpc::Dispatcher for LogIngestServiceServer<T>
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path

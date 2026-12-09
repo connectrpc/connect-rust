@@ -584,18 +584,14 @@ for WellKnownTypesServiceServer<T> {
             "CreateEvent" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::anthropic::connectrpc::wkt::v1::CreateEventRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::anthropic::connectrpc::wkt::v1::__buffa::view::CreateEventRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::anthropic::connectrpc::wkt::v1::__buffa::view::CreateEventRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::anthropic::connectrpc::wkt::v1::CreateEventRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.create_event(ctx, req)
                         .await?
                         .encode::<
@@ -606,18 +602,14 @@ for WellKnownTypesServiceServer<T> {
             "CalculateDuration" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::anthropic::connectrpc::wkt::v1::CalculateDurationRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::anthropic::connectrpc::wkt::v1::__buffa::view::CalculateDurationRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::anthropic::connectrpc::wkt::v1::__buffa::view::CalculateDurationRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::anthropic::connectrpc::wkt::v1::CalculateDurationRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.calculate_duration(ctx, req)
                         .await?
                         .encode::<
@@ -628,18 +620,14 @@ for WellKnownTypesServiceServer<T> {
             "ProcessMetadata" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::anthropic::connectrpc::wkt::v1::ProcessMetadataRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::anthropic::connectrpc::wkt::v1::__buffa::view::ProcessMetadataRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::anthropic::connectrpc::wkt::v1::__buffa::view::ProcessMetadataRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::anthropic::connectrpc::wkt::v1::ProcessMetadataRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.process_metadata(ctx, req)
                         .await?
                         .encode::<
@@ -650,18 +638,14 @@ for WellKnownTypesServiceServer<T> {
             "Heartbeat" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        ::buffa_types::google::protobuf::Empty,
-                    >(request.encoded()?, format)?;
-                    let req: ::buffa_types::google::protobuf::__buffa::view::EmptyView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        ::buffa_types::google::protobuf::__buffa::view::EmptyView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         ::buffa_types::google::protobuf::Empty,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.heartbeat(ctx, req)
                         .await?
                         .encode::<::buffa_types::google::protobuf::Timestamp>(format)
@@ -674,7 +658,7 @@ for WellKnownTypesServiceServer<T> {
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path

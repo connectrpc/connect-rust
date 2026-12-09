@@ -82,9 +82,8 @@ enum Method {
 ///
 /// `spec` is `None` until [`Router::with_spec`] runs for the route. The
 /// generated `FooServiceExt::register` always chains `.with_spec(...)`
-/// after the `route_*` call; hand-written registrations may omit it
-/// (their paths are usually owned `String`s, not `&'static str`s, so
-/// they cannot construct a [`Spec`] anyway).
+/// after the `route_*` call; hand-written registrations may omit it, or
+/// chain it with a `Spec` whose `procedure` is a `&'static str`.
 struct RegisteredMethod {
     method: Method,
     spec: Option<Spec>,
@@ -639,7 +638,9 @@ impl Router {
     /// `FooServiceExt::register` calls this after registering each method so
     /// the dynamic `Router` carries the same per-method metadata as the
     /// monomorphic `FooServiceServer<T>`. Most users do not need to call this
-    /// directly.
+    /// directly. Call it on a hand-registered route to give it a `Spec`, for
+    /// example one with [`Spec::with_request_type`] for
+    /// `RequestContext::reflect_request`.
     ///
     /// # Panics
     ///
@@ -775,7 +776,7 @@ impl crate::dispatcher::Dispatcher for Router {
         &self,
         path: &str,
         ctx: crate::response::RequestContext,
-        request: bytes::Bytes,
+        request: crate::Payload,
         format: crate::codec::CodecFormat,
     ) -> crate::dispatcher::StreamingResult {
         match self.methods.get(path).map(|m| &m.method) {

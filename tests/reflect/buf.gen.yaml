@@ -1,0 +1,25 @@
+# Code generation configuration for the reflection tests.
+#
+# The generated code is checked in; regenerate with:
+#   task test:reflect:generate
+version: v2
+plugins:
+  - local: ../../../buffa/target/release/protoc-gen-buffa
+    out: src/generated/buffa
+    strategy: all
+    # `reflect_mode=vtable` makes the generated views implement
+    # `ReflectMessage`.
+    opt: [views=true, json=true, reflect_mode=vtable]
+  - local: ../../../buffa/target/release/protoc-gen-buffa-packaging
+    out: src/generated/buffa
+    strategy: all
+  - local: ../../target/release/protoc-gen-connect-rust
+    out: src/generated/connect
+    # `reflect_all_message_types` records the message types on the `*_SPEC`
+    # constants: the connect plugin cannot tell how the messages were
+    # generated.
+    opt: [buffa_module=crate::proto, reflect_all_message_types]
+  - local: ../../../buffa/target/release/protoc-gen-buffa-packaging
+    out: src/generated/connect
+    strategy: all
+    opt: [filter=services]

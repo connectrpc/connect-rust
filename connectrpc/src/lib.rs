@@ -169,6 +169,7 @@
 //! | `server` | ✗ | Standalone hyper-based server |
 //! | `server-tls` | ✗ | TLS for the built-in server |
 //! | `tls` | ✗ | Convenience: `server-tls` + `client-tls` |
+//! | `reflect` | ✗ | Message reflection through buffa (`Spec::reflect_request`, `reflect_response`); for gRPC server reflection, see `connectrpc-reflection` |
 //! | `axum` | ✗ | Axum integration (`Router::into_axum_service`); the `connectrpc::axum` module also needs `server`, and `serve_tls` needs `server-tls` |
 
 #![deny(unsafe_code)]
@@ -214,6 +215,7 @@ pub mod handler;
 pub mod interceptor;
 pub mod payload;
 pub mod protocol;
+pub mod reflect;
 pub mod request;
 pub mod response;
 pub mod router;
@@ -223,6 +225,32 @@ pub mod stream_message;
 
 #[cfg(test)]
 pub(crate) mod test_budget;
+
+/// Counts message decodes on the current thread, for tests that check a
+/// message is decoded once. Not public API.
+#[cfg(any(test, feature = "__decode-count"))]
+#[doc(hidden)]
+pub mod __decode_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The number of decodes on this thread since the last [`reset`].
+    pub fn get() -> usize {
+        COUNT.with(Cell::get)
+    }
+
+    /// Set this thread's count to zero.
+    pub fn reset() {
+        COUNT.with(|count| count.set(0));
+    }
+
+    pub(crate) fn add() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+}
 
 // Optional: HTTP client
 pub mod client;

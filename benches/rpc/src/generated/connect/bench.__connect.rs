@@ -659,18 +659,12 @@ impl<T: BenchService> ::connectrpc::Dispatcher for BenchServiceServer<T> {
             "Unary" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::bench::v1::BenchRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::bench::v1::__buffa::view::BenchRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::bench::v1::__buffa::view::BenchRequestView<'static>,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::bench::v1::BenchRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.unary(ctx, req)
                         .await?
                         .encode::<crate::proto::bench::v1::BenchResponse>(format)
@@ -679,18 +673,12 @@ impl<T: BenchService> ::connectrpc::Dispatcher for BenchServiceServer<T> {
             "LogUnary" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::bench::v1::LogRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::bench::v1::__buffa::view::LogRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::bench::v1::__buffa::view::LogRequestView<'static>,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::bench::v1::LogRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.log_unary(ctx, req)
                         .await?
                         .encode::<crate::proto::bench::v1::LogResponse>(format)
@@ -699,18 +687,12 @@ impl<T: BenchService> ::connectrpc::Dispatcher for BenchServiceServer<T> {
             "LogUnaryOwned" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::bench::v1::LogRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::bench::v1::__buffa::view::LogRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::bench::v1::__buffa::view::LogRequestView<'static>,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::bench::v1::LogRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.log_unary_owned(ctx, req)
                         .await?
                         .encode::<crate::proto::bench::v1::LogResponse>(format)
@@ -723,7 +705,7 @@ impl<T: BenchService> ::connectrpc::Dispatcher for BenchServiceServer<T> {
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path
@@ -735,18 +717,12 @@ impl<T: BenchService> ::connectrpc::Dispatcher for BenchServiceServer<T> {
             "ServerStream" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::bench::v1::BenchRequest,
-                    >(request, format)?;
-                    let req: crate::proto::bench::v1::__buffa::view::BenchRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::bench::v1::__buffa::view::BenchRequestView<'static>,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::bench::v1::BenchRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     let resp = svc.server_stream(ctx, req).await?;
                     ::std::result::Result::Ok(
                         resp
@@ -779,7 +755,7 @@ impl<T: BenchService> ::connectrpc::Dispatcher for BenchServiceServer<T> {
                 ::std::boxed::Box::pin(async move {
                     let req_stream = ::connectrpc::dispatcher::codegen::decode_message_request_stream::<
                         crate::proto::bench::v1::BenchRequest,
-                    >(requests, format, ctx.decode_options().clone());
+                    >(requests);
                     svc.client_stream(ctx, req_stream)
                         .await?
                         .encode::<crate::proto::bench::v1::BenchResponse>(format)
@@ -806,7 +782,7 @@ impl<T: BenchService> ::connectrpc::Dispatcher for BenchServiceServer<T> {
                 ::std::boxed::Box::pin(async move {
                     let req_stream = ::connectrpc::dispatcher::codegen::decode_message_request_stream::<
                         crate::proto::bench::v1::BenchRequest,
-                    >(requests, format, ctx.decode_options().clone());
+                    >(requests);
                     let resp = svc.bidi_stream(ctx, req_stream).await?;
                     ::std::result::Result::Ok(
                         resp
@@ -1392,18 +1368,12 @@ impl<T: EchoService> ::connectrpc::Dispatcher for EchoServiceServer<T> {
             "Echo" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::bench::v1::EchoRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::bench::v1::__buffa::view::EchoRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::bench::v1::__buffa::view::EchoRequestView<'static>,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::bench::v1::EchoRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.echo(ctx, req)
                         .await?
                         .encode::<crate::proto::bench::v1::EchoResponse>(format)
@@ -1416,7 +1386,7 @@ impl<T: EchoService> ::connectrpc::Dispatcher for EchoServiceServer<T> {
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path
@@ -1805,18 +1775,12 @@ impl<T: LogIngestService> ::connectrpc::Dispatcher for LogIngestServiceServer<T>
             "Ingest" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::bench::v1::LogRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::bench::v1::__buffa::view::LogRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::bench::v1::__buffa::view::LogRequestView<'static>,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::bench::v1::LogRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.ingest(ctx, req)
                         .await?
                         .encode::<crate::proto::bench::v1::LogIngestResponse>(format)
@@ -1829,7 +1793,7 @@ impl<T: LogIngestService> ::connectrpc::Dispatcher for LogIngestServiceServer<T>
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path

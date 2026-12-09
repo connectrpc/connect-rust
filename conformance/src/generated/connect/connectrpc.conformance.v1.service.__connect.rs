@@ -935,18 +935,14 @@ impl<T: ConformanceService> ::connectrpc::Dispatcher for ConformanceServiceServe
             "Unary" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::connectrpc::conformance::v1::UnaryRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::connectrpc::conformance::v1::__buffa::view::UnaryRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::connectrpc::conformance::v1::__buffa::view::UnaryRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::connectrpc::conformance::v1::UnaryRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.unary(ctx, req)
                         .await?
                         .encode::<
@@ -957,18 +953,14 @@ impl<T: ConformanceService> ::connectrpc::Dispatcher for ConformanceServiceServe
             "Unimplemented" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::connectrpc::conformance::v1::UnimplementedRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::connectrpc::conformance::v1::__buffa::view::UnimplementedRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::connectrpc::conformance::v1::__buffa::view::UnimplementedRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::connectrpc::conformance::v1::UnimplementedRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.unimplemented(ctx, req)
                         .await?
                         .encode::<
@@ -979,18 +971,14 @@ impl<T: ConformanceService> ::connectrpc::Dispatcher for ConformanceServiceServe
             "IdempotentUnary" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::connectrpc::conformance::v1::IdempotentUnaryRequest,
-                    >(request.encoded()?, format)?;
-                    let req: crate::proto::connectrpc::conformance::v1::__buffa::view::IdempotentUnaryRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::connectrpc::conformance::v1::__buffa::view::IdempotentUnaryRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::connectrpc::conformance::v1::IdempotentUnaryRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     svc.idempotent_unary(ctx, req)
                         .await?
                         .encode::<
@@ -1005,7 +993,7 @@ impl<T: ConformanceService> ::connectrpc::Dispatcher for ConformanceServiceServe
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path
@@ -1017,18 +1005,14 @@ impl<T: ConformanceService> ::connectrpc::Dispatcher for ConformanceServiceServe
             "ServerStream" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
                 ::std::boxed::Box::pin(async move {
-                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
-                        crate::proto::connectrpc::conformance::v1::ServerStreamRequest,
-                    >(request, format)?;
-                    let req: crate::proto::connectrpc::conformance::v1::__buffa::view::ServerStreamRequestView<
-                        '_,
-                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
-                        &body,
-                        ctx.decode_options(),
-                    )?;
+                    let req = ::connectrpc::dispatcher::codegen::take_request_view::<
+                        crate::proto::connectrpc::conformance::v1::__buffa::view::ServerStreamRequestView<
+                            'static,
+                        >,
+                    >(request)?;
                     let req = ::connectrpc::ServiceRequest::<
                         crate::proto::connectrpc::conformance::v1::ServerStreamRequest,
-                    >::from_parts(&req, &body);
+                    >::from_parts(req.reborrow(), req.bytes());
                     let resp = svc.server_stream(ctx, req).await?;
                     ::std::result::Result::Ok(
                         resp
@@ -1061,7 +1045,7 @@ impl<T: ConformanceService> ::connectrpc::Dispatcher for ConformanceServiceServe
                 ::std::boxed::Box::pin(async move {
                     let req_stream = ::connectrpc::dispatcher::codegen::decode_message_request_stream::<
                         crate::proto::connectrpc::conformance::v1::ClientStreamRequest,
-                    >(requests, format, ctx.decode_options().clone());
+                    >(requests);
                     svc.client_stream(ctx, req_stream)
                         .await?
                         .encode::<
@@ -1090,7 +1074,7 @@ impl<T: ConformanceService> ::connectrpc::Dispatcher for ConformanceServiceServe
                 ::std::boxed::Box::pin(async move {
                     let req_stream = ::connectrpc::dispatcher::codegen::decode_message_request_stream::<
                         crate::proto::connectrpc::conformance::v1::BidiStreamRequest,
-                    >(requests, format, ctx.decode_options().clone());
+                    >(requests);
                     let resp = svc.bidi_stream(ctx, req_stream).await?;
                     ::std::result::Result::Ok(
                         resp

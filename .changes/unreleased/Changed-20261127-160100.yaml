@@ -1,0 +1,9 @@
+kind: Changed
+body: |-
+    **`Router` streaming handlers that take owned messages receive a request
+    replaced with `set_message` without re-decoding it.** Previously the
+    replacement was re-encoded and decoded again as the method's request type
+    under the configured `Limits`, so a wire-compatible message of another
+    Rust type was accepted. Now it must already be the method's Rust request
+    type, and any other type fails with `internal`.
+time: 2026-11-27T16:01:00.000000000+00:00
