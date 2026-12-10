@@ -33,10 +33,9 @@ esac
 TARBALL="connectconformance-${VERSION}-${OS}-${ARCH}.tar.gz"
 DOWNLOAD_URL="https://github.com/connectrpc/conformance/releases/download/${VERSION}/${TARBALL}"
 
-# Check if already downloaded
-if [[ -f "$CONFORMANCE_BIN" ]]; then
-    echo "Conformance runner already exists at ${CONFORMANCE_BIN}"
-    echo "Delete it first if you want to re-download."
+# Check if the requested version is already downloaded
+if [[ -x "$CONFORMANCE_BIN" ]] && "$CONFORMANCE_BIN" --version 2>/dev/null | grep -qF "$VERSION"; then
+    echo "Conformance runner ${VERSION} already exists at ${CONFORMANCE_BIN}"
     exit 0
 fi
 

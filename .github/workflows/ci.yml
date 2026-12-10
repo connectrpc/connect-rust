@@ -246,25 +246,34 @@ jobs:
   # (~20s) finishes in the shadow of the client suite (~90s), so the
   # duplicated build is net-faster than running both serially.
   conformance:
-    name: Conformance (${{ matrix.mode }})
+    name: Conformance (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          - mode: server
+          - name: server
+            mode: server
             config: conformance/config/connect-only.yaml
             bin: conformance-server
-          - mode: client
+            version: v1.0.5
+          - name: server-websocket
+            mode: server
+            config: conformance/config/connect-websocket.yaml
+            bin: conformance-server
+            version: v1.0.8
+          - name: client
+            mode: client
             config: conformance/config/client-connect-only.yaml
             bin: conformance-client
+            version: v1.0.5
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1 (sha-pinned)
       - name: Download conformance runner
-        run: ./conformance/scripts/download-conformance.sh
+        run: ./conformance/scripts/download-conformance.sh ${{ matrix.version }}
       - name: Build conformance binary
         run: cargo build --locked --release -p connectrpc-conformance --bin ${{ matrix.bin }}
       - name: Run conformance suite
@@ -272,37 +281,6 @@ jobs:
           ./conformance/bin/connectconformance --mode ${{ matrix.mode }} \
             --conf ${{ matrix.config }} \
             -- ./target/release/${{ matrix.bin }}
-
-  # WebSocket streaming conformance tests: built from connectrpc/conformance
-  # main (v1.1.0-dev, including #1212) until a release is cut.
-  conformance-websocket:
-    name: Conformance (server-websocket)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1 (sha-pinned)
-      - uses: actions/checkout@v4
-        with:
-          repository: connectrpc/conformance
-          ref: 14f033940dd77023e836bbdbc54c41c28dab4788
-          path: .conformance-runner
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: .conformance-runner/go.mod
-          cache-dependency-path: .conformance-runner/go.sum
-      - name: Build conformance runner (v1.1.0-dev)
-        run: |
-          mkdir -p conformance/bin
-          go -C .conformance-runner build -o "$PWD/conformance/bin/connectconformance" ./cmd/connectconformance
-      - name: Build conformance server
-        run: cargo build --locked --release -p connectrpc-conformance --bin conformance-server
-      - name: Run WebSocket conformance suite
-        run: |
-          ./conformance/bin/connectconformance --mode server \
-            --conf conformance/config/connect-websocket.yaml \
-            -- ./target/release/conformance-server
 
   # Verify wasm32 compilation and run browser integration tests
   wasm:
