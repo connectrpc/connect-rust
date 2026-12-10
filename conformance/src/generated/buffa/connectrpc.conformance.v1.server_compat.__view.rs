@@ -77,6 +77,24 @@ pub struct ServerCompatRequestView<'a> {
     pub server_creds: ::buffa::MessageFieldView<
         super::super::__buffa::view::TLSCredsView<'a>,
     >,
+    /// If true, the server must accept WebSocket streaming for the Connect
+    /// protocol, with the allow list in websocket_allowed_headers. The server
+    /// also receives Connect requests that do not use WebSocket streaming.
+    ///
+    /// This will always be false unless the config enables WebSocket
+    /// streaming, protocol is PROTOCOL_CONNECT, and http_version is
+    /// HTTP_VERSION_1.
+    ///
+    /// Field 9: `use_websocket`
+    pub use_websocket: bool,
+    /// The server must configure its allow list for a client's
+    /// Leading-Metadata message with exactly these lower-case header names.
+    /// The list may be empty.
+    ///
+    /// This will always be empty if use_websocket is false.
+    ///
+    /// Field 8: `websocket_allowed_headers`
+    pub websocket_allowed_headers: ::buffa::RepeatedView<'a, &'a str>,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for ServerCompatRequestView<'a> {
@@ -169,6 +187,24 @@ impl<'a> ::buffa::MessageView<'a> for ServerCompatRequestView<'a> {
                     }
                 }
             }
+            9u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.use_websocket = ::buffa::types::decode_bool(&mut cur)?;
+            }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                view.websocket_allowed_headers.push(__elem);
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -211,6 +247,12 @@ impl<'a> ::buffa::MessageView<'a> for ServerCompatRequestView<'a> {
                 }
                 None => ::buffa::MessageField::none(),
             },
+            use_websocket: self.use_websocket,
+            websocket_allowed_headers: self
+                .websocket_allowed_headers
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -256,6 +298,12 @@ impl<'a> ::buffa::ViewEncode<'a> for ServerCompatRequestView<'a> {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        for v in &self.websocket_allowed_headers {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        if self.use_websocket {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -295,6 +343,12 @@ impl<'a> ::buffa::ViewEncode<'a> for ServerCompatRequestView<'a> {
                 buf,
             );
             self.server_creds.write_to(__cache, buf);
+        }
+        for v in &self.websocket_allowed_headers {
+            ::buffa::types::put_string_field(8u32, v, buf);
+        }
+        if self.use_websocket {
+            ::buffa::types::put_bool_field(9u32, self.use_websocket, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -344,6 +398,16 @@ impl<'__a> ::serde::Serialize for ServerCompatRequestView<'__a> {
             if let ::core::option::Option::Some(__v) = self.server_creds.as_option() {
                 __map.serialize_entry("serverCreds", __v)?;
             }
+        }
+        if self.use_websocket {
+            __map.serialize_entry("useWebsocket", &self.use_websocket)?;
+        }
+        if !self.websocket_allowed_headers.is_empty() {
+            __map
+                .serialize_entry(
+                    "websocketAllowedHeaders",
+                    &*self.websocket_allowed_headers,
+                )?;
         }
         __map.end()
     }
@@ -517,6 +581,30 @@ impl ServerCompatRequestOwnedView {
         &self,
     ) -> &::buffa::MessageFieldView<super::super::__buffa::view::TLSCredsView<'_>> {
         &self.0.reborrow().server_creds
+    }
+    /// If true, the server must accept WebSocket streaming for the Connect
+    /// protocol, with the allow list in websocket_allowed_headers. The server
+    /// also receives Connect requests that do not use WebSocket streaming.
+    ///
+    /// This will always be false unless the config enables WebSocket
+    /// streaming, protocol is PROTOCOL_CONNECT, and http_version is
+    /// HTTP_VERSION_1.
+    ///
+    /// Field 9: `use_websocket`
+    #[must_use]
+    pub fn use_websocket(&self) -> bool {
+        self.0.reborrow().use_websocket
+    }
+    /// The server must configure its allow list for a client's
+    /// Leading-Metadata message with exactly these lower-case header names.
+    /// The list may be empty.
+    ///
+    /// This will always be empty if use_websocket is false.
+    ///
+    /// Field 8: `websocket_allowed_headers`
+    #[must_use]
+    pub fn websocket_allowed_headers(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+        &self.0.reborrow().websocket_allowed_headers
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<ServerCompatRequestView<'static>>>
