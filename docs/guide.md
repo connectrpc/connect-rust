@@ -45,14 +45,14 @@ complete dependency block for a typical (JSON-capable) service:
 
 ```toml
 [dependencies]
-connectrpc = "0.9"
+connectrpc = "0.10"
 buffa = { version = "0.9", features = ["json"] }
 buffa-types = { version = "0.9", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [build-dependencies]
-connectrpc-build = "0.9"
+connectrpc-build = "0.10"
 ```
 
 The `buffa`/`serde` entries come from buffa's generated message types.
@@ -87,16 +87,16 @@ Common combinations:
 
 ```toml
 # Just the server, behind axum
-connectrpc = { version = "0.9", features = ["axum"] }
+connectrpc = { version = "0.10", features = ["axum"] }
 
 # Server + client, both with TLS
-connectrpc = { version = "0.9", features = ["axum", "client", "tls"] }
+connectrpc = { version = "0.10", features = ["axum", "client", "tls"] }
 
 # Built-in server (no axum)
-connectrpc = { version = "0.9", features = ["server"] }
+connectrpc = { version = "0.10", features = ["server"] }
 
 # Minimal (wasm-friendly: no networking, no native compression)
-connectrpc = { version = "0.9", default-features = false }
+connectrpc = { version = "0.10", default-features = false }
 ```
 
 ### Proto-only (no-JSON) builds
@@ -122,7 +122,7 @@ It takes two coordinated settings:
    # `default-features = false` is the only way to drop `json`, so it also drops
    # the default compression features (`gzip`/`zstd`) — re-list the ones you
    # still want.
-   connectrpc = { version = "0.9", default-features = false, features = ["server", "gzip", "zstd"] }
+   connectrpc = { version = "0.10", default-features = false, features = ["server", "gzip", "zstd"] }
    ```
 
 With `json` off, the `Message + serde` requirement is replaced by the
@@ -163,7 +163,7 @@ unused serde impls, turn it off the same way, and re-list `views` if generated
 code has these types as fields:
 
 ```toml
-connectrpc-types = { version = "0.9", default-features = false, features = ["views"] }
+connectrpc-types = { version = "0.10", default-features = false, features = ["views"] }
 ```
 
 Such code comes from `protoc-gen-buffa`, so remove its serde impls by leaving
@@ -195,7 +195,7 @@ Generate code with `connectrpc-build` in `build.rs`:
 
 ```toml
 [build-dependencies]
-connectrpc-build = "0.9"
+connectrpc-build = "0.10"
 ```
 
 ```rust
@@ -1793,8 +1793,8 @@ route for `httpGet:` probes; add the gRPC service for `grpc:` probes.
 
 ```toml
 [dependencies]
-connectrpc = { version = "0.9", features = ["server"] }
-connectrpc-health = "0.9"
+connectrpc = { version = "0.10", features = ["server"] }
+connectrpc-health = "0.10"
 ```
 
 ```rust,no_run
@@ -1865,8 +1865,8 @@ Server-only deployments turn it off:
 
 ```toml
 [dependencies]
-connectrpc = { version = "0.9", features = ["server"] }
-connectrpc-health = { version = "0.9", default-features = false }
+connectrpc = { version = "0.10", features = ["server"] }
+connectrpc-health = { version = "0.10", default-features = false }
 ```
 
 That drops `connectrpc/client` (the HTTP/2 transport stack) from the
@@ -1894,8 +1894,8 @@ gRPC, gRPC-Web, and the Connect protocol alike.
 
 ```toml
 [dependencies]
-connectrpc = { version = "0.9", features = ["server"] }
-connectrpc-reflection = "0.9"
+connectrpc = { version = "0.10", features = ["server"] }
+connectrpc-reflection = "0.10"
 ```
 
 Emit a descriptor set from your build script (see
@@ -2290,7 +2290,7 @@ ready-made in the `connectrpc-types` crate, so peers in other languages
 recognise them:
 
 ```toml
-connectrpc-types = "0.9"
+connectrpc-types = "0.10"
 ```
 
 ```rust
