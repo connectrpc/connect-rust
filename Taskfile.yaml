@@ -3,7 +3,9 @@ version: "3"
 
 vars:
   CONFORMANCE_VERSION: v1.0.5
+  CONFORMANCE_DEV_REF: 14f033940dd77023e836bbdbc54c41c28dab4788
   CONFORMANCE_BIN: "{{.ROOT_DIR}}/conformance/bin/connectconformance"
+  CONFORMANCE_DEV_BIN: "{{.ROOT_DIR}}/conformance/bin/dev/connectconformance"
   SERVER_BIN: "{{.ROOT_DIR}}/target/release/conformance-server"
   CLIENT_BIN: "{{.ROOT_DIR}}/target/release/conformance-client"
 
@@ -314,14 +316,22 @@ tasks:
           --conf "{{.ROOT_DIR}}/conformance/config/connect-tls.yaml" \
           -- "{{.SERVER_BIN}}"
 
+  conformance:install-dev:
+    desc: Build the v1.1.0-dev conformance test runner (with WebSocket streaming tests) via go install
+    status:
+      - test -x "{{.CONFORMANCE_DEV_BIN}}"
+    cmds:
+      - mkdir -p "{{.ROOT_DIR}}/conformance/bin/dev"
+      - GOBIN="{{.ROOT_DIR}}/conformance/bin/dev" go install "connectrpc.com/conformance/cmd/connectconformance@{{.CONFORMANCE_DEV_REF}}"
+
   conformance:test-connect-websocket:
-    desc: Run server conformance tests for WebSocket streaming (needs a runner that knows supports_websocket; set CONFORMANCE_BIN)
-    deps: [conformance:download, conformance:build]
+    desc: Run server conformance tests for WebSocket streaming (builds connectrpc/conformance v1.1.0-dev)
+    deps: [conformance:install-dev, conformance:build]
     cmds:
       - |
         echo "Running WebSocket streaming server conformance tests..."
         echo ""
-        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
+        RUST_LOG=warn "{{.CONFORMANCE_DEV_BIN}}" --mode server \
           --conf "{{.ROOT_DIR}}/conformance/config/connect-websocket.yaml" \
           -- "{{.SERVER_BIN}}"
 
