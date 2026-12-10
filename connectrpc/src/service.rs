@@ -1687,16 +1687,12 @@ where
         #[cfg(feature = "websocket")]
         if let Some(config) = &self.websocket
             && websocket_dispatch(req.extensions()).is_none()
+            && crate::websocket::server::is_upgrade(req.headers())
         {
-            use crate::websocket::server::{Route, accept, route};
-            match route(config, &req) {
-                Route::Http => {}
-                Route::Respond(response) => return Box::pin(std::future::ready(Ok(*response))),
-                Route::Upgrade(procedure) => {
-                    let response = accept(self.clone(), Arc::clone(config), req, procedure);
-                    return Box::pin(std::future::ready(Ok(response)));
-                }
-            }
+            let procedure = req.uri().path().to_owned();
+            let response =
+                crate::websocket::server::accept(self.clone(), Arc::clone(config), req, procedure);
+            return Box::pin(std::future::ready(Ok(response)));
         }
 
         let dispatcher = Arc::clone(&self.dispatcher);

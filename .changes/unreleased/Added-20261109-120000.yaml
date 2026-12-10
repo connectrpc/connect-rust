@@ -7,9 +7,8 @@ body: |-
     same-host origins only; a WebSocket RPC to a unary or server-streaming
     procedure fails with `unimplemented`. By default a client may set no
     request headers in its first message, the `M` message (list them with
-    `WebSocketConfig::with_allowed_headers`), a cross-origin handshake gets
-    `403` (`with_allowed_origins`), and WebSocket shares each procedure's
-    path (`with_path_prefix` moves it under a prefix). With it, `Server` stops
+    `WebSocketConfig::with_allowed_headers`) and a cross-origin handshake gets
+    `403` (`with_allowed_origins`). With it, `Server` stops
     advertising HTTP/2 extended CONNECT (RFC 8441);
     `ConnectionConfig::with_http2_extended_connect` lets other hosts do the
     same. There is no WebSocket client transport.

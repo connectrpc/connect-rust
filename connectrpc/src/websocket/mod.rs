@@ -31,8 +31,7 @@
 //! hyper-util's `serve_connection_with_upgrades`, or with `.with_upgrades()`
 //! on hyper's HTTP/1 connection; otherwise the handshake fails with a `500`.
 //! An RPC over WebSocket runs through the same interceptors, limits, and
-//! deadline policy as one over HTTP. Handlers and interceptors can tell the
-//! two apart with the [`WebSocketRpc`] request extension.
+//! deadline policy as one over HTTP.
 //!
 //! A WebSocket handshake cannot carry a request body, and a browser cannot
 //! set headers on it, so the client sends its request headers in its first
@@ -96,7 +95,6 @@
 //!
 //! [`Interceptor`]: crate::Interceptor
 
-use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) mod server;
@@ -105,36 +103,9 @@ mod wire;
 #[cfg(all(test, feature = "server", feature = "json"))]
 mod e2e;
 
-/// The `Sec-WebSocket-Protocol` token that selects the Protobuf binary codec:
-/// `connectrpc.1+proto`.
-pub const SUBPROTOCOL_PROTO: &str = wire::SUBPROTOCOL_PROTO;
-/// The `Sec-WebSocket-Protocol` token that selects the Protobuf JSON codec:
-/// `connectrpc.1+json`.
-pub const SUBPROTOCOL_JSON: &str = wire::SUBPROTOCOL_JSON;
-
-/// Request extension present on every RPC that arrived over WebSocket.
-///
-/// Read it from [`RequestContext::extensions`](crate::RequestContext::extensions)
-/// in a handler, or from the request head in an interceptor:
-///
-/// ```rust,ignore
-/// if ctx.extensions().get::<connectrpc::websocket::WebSocketRpc>().is_some() {
-///     // carried over WebSocket
-/// }
-/// ```
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct WebSocketRpc;
-
-/// The default for [`WebSocketConfig::with_keep_alive`]: 30 seconds.
-pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
-/// The default for [`WebSocketConfig::with_keep_alive_timeout`]: five
-/// minutes.
-pub const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-/// The default for [`WebSocketConfig::with_opening_timeout`]: 30 seconds.
-pub const DEFAULT_OPENING_TIMEOUT: Duration = Duration::from_secs(30);
-
-type OriginCheck = Arc<dyn Fn(&http::HeaderMap) -> bool + Send + Sync>;
+const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_OPENING_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Server-side settings for WebSocket streaming.
 ///
@@ -142,29 +113,13 @@ type OriginCheck = Arc<dyn Fn(&http::HeaderMap) -> bool + Send + Sync>;
 /// allow list, 30 seconds for the client's `M` message, and a Ping every
 /// 30 seconds. An RPC's deadline is the client's timeout as moderated by the
 /// service's [`DeadlinePolicy`](crate::DeadlinePolicy), as over HTTP.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct WebSocketConfig {
-    pub(crate) path_prefix: Option<String>,
     pub(crate) allowed_origins: Vec<String>,
-    pub(crate) origin_check: Option<OriginCheck>,
     pub(crate) allowed_headers: Vec<http::HeaderName>,
     pub(crate) opening_timeout: Option<Duration>,
     pub(crate) keep_alive_interval: Option<Duration>,
     pub(crate) keep_alive_timeout: Duration,
-}
-
-impl std::fmt::Debug for WebSocketConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WebSocketConfig")
-            .field("path_prefix", &self.path_prefix)
-            .field("allowed_origins", &self.allowed_origins)
-            .field("origin_check", &self.origin_check.as_ref().map(|_| ".."))
-            .field("allowed_headers", &self.allowed_headers)
-            .field("opening_timeout", &self.opening_timeout)
-            .field("keep_alive_interval", &self.keep_alive_interval)
-            .field("keep_alive_timeout", &self.keep_alive_timeout)
-            .finish()
-    }
 }
 
 impl Default for WebSocketConfig {
@@ -178,9 +133,7 @@ impl WebSocketConfig {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            path_prefix: None,
             allowed_origins: Vec::new(),
-            origin_check: None,
             allowed_headers: Vec::new(),
             opening_timeout: Some(DEFAULT_OPENING_TIMEOUT),
             keep_alive_interval: Some(DEFAULT_KEEP_ALIVE_INTERVAL),
@@ -188,31 +141,11 @@ impl WebSocketConfig {
         }
     }
 
-    /// Serve WebSocket only under `prefix`, so a load balancer can route
-    /// upgrades by URL alone.
-    ///
-    /// With a prefix, `/{prefix}/{service}/{method}` accepts only upgrades
-    /// (anything else gets `404`), and the bare procedure paths accept only
-    /// plain HTTP (an upgrade there gets `400`). WebSocket
-    /// clients include the prefix in their base URL, such as
-    /// `https://host/ws`. Leading and trailing `/` are ignored, so `"ws"`,
-    /// `"/ws"` and `"/ws/"` are the same prefix; an empty prefix turns the
-    /// split off.
-    ///
-    /// The prefix is matched at the start of the path this service sees.
-    #[must_use]
-    pub fn with_path_prefix(mut self, prefix: impl AsRef<str>) -> Self {
-        let trimmed = prefix.as_ref().trim_matches('/');
-        self.path_prefix = (!trimmed.is_empty()).then(|| format!("/{trimmed}"));
-        self
-    }
-
     /// Accept handshakes from these origins in addition to same-host ones.
     ///
     /// Each entry is compared with the whole `Origin` header
     /// (`scheme://host[:port]`), ignoring ASCII case. Replaces any previous
-    /// list, and is ignored once [`with_origin_check`](Self::with_origin_check)
-    /// is set.
+    /// list.
     ///
     /// "Same-host" compares the origin's host and port with the request's
     /// `Host` header. Behind a proxy that rewrites `Host` to an internal
@@ -229,24 +162,6 @@ impl WebSocketConfig {
         S: Into<String>,
     {
         self.allowed_origins = origins.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Replace the origin check with `check`, which sees the handshake's
-    /// headers and returns whether to accept it. A refused handshake gets
-    /// `403 Forbidden`.
-    ///
-    /// The check runs only for handshakes that carry an `Origin` header; one
-    /// without it is not from a browser and is always accepted, so this is
-    /// no substitute for authenticating RPCs in an interceptor. This
-    /// replaces both the same-host rule and
-    /// [`with_allowed_origins`](Self::with_allowed_origins).
-    #[must_use]
-    pub fn with_origin_check<F>(mut self, check: F) -> Self
-    where
-        F: Fn(&http::HeaderMap) -> bool + Send + Sync + 'static,
-    {
-        self.origin_check = Some(Arc::new(check));
         self
     }
 
@@ -302,46 +217,27 @@ impl WebSocketConfig {
         self
     }
 
-    /// How long the server waits for the client's `M` message, its first,
-    /// before ending the RPC with `deadline_exceeded`. `None` or zero leaves
-    /// only the RPC deadline. Defaults to [`DEFAULT_OPENING_TIMEOUT`].
-    ///
-    /// A client that upgrades and then sends nothing still answers Pings, so
-    /// keep-alive does not catch it; this bound does. To bound the RPC after
-    /// that, set a default timeout and a maximum on the service's
-    /// [`DeadlinePolicy`](crate::DeadlinePolicy); without a default timeout,
-    /// an RPC whose client set no timeout has no deadline.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_opening_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+    pub(crate) fn with_opening_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
         self.opening_timeout = timeout.into().filter(|timeout| !timeout.is_zero());
         self
     }
 
     /// How often the server sends a WebSocket Ping, so that proxies which
     /// drop idle connections see traffic on a quiet stream. `None` or zero
-    /// turns the Pings off. Pick an interval well under the idle timeout of
-    /// every proxy between client and server.
+    /// turns the Pings (and idle-connection timeout) off. Defaults to 30
+    /// seconds; pick an interval well under the idle timeout of every proxy
+    /// between client and server.
     #[must_use]
     pub fn with_keep_alive(mut self, interval: impl Into<Option<Duration>>) -> Self {
         self.keep_alive_interval = interval.into().filter(|interval| !interval.is_zero());
         self
     }
 
-    /// How long the server lets a client send nothing, not even a Pong,
-    /// before closing the connection with code 1011. Raised to at least two
-    /// keep-alive intervals, so zero means two intervals; turn the check off
-    /// with [`with_keep_alive(None)`](Self::with_keep_alive), which also
-    /// stops the Pings.
-    ///
-    /// A client that stops reading also stops answering Pings, so this also
-    /// ends an RPC whose client has stopped taking messages.
-    ///
-    /// While the handler leaves a request message unread, the server stops
-    /// reading the connection, so it cannot tell a slow handler from a dead
-    /// client; the timer pauses, and only the RPC's deadline, if it has one,
-    /// bounds the wait.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_keep_alive_timeout(mut self, timeout: Duration) -> Self {
+    pub(crate) fn with_keep_alive_timeout(mut self, timeout: Duration) -> Self {
         self.keep_alive_timeout = timeout;
         self
     }
@@ -359,9 +255,6 @@ impl WebSocketConfig {
             .is_some()
         {
             return false;
-        }
-        if let Some(check) = &self.origin_check {
-            return check(headers);
         }
         let Ok(origin) = origin.to_str() else {
             return false;
@@ -399,16 +292,6 @@ mod tests {
     }
 
     #[test]
-    fn path_prefix_is_normalized() {
-        for prefix in ["ws", "/ws", "/ws/", "ws/"] {
-            let config = WebSocketConfig::new().with_path_prefix(prefix);
-            assert_eq!(config.path_prefix.as_deref(), Some("/ws"));
-        }
-        let config = WebSocketConfig::new().with_path_prefix("/");
-        assert_eq!(config.path_prefix, None);
-    }
-
-    #[test]
     fn default_origin_policy_is_same_host() {
         let config = WebSocketConfig::new();
         assert!(config.origin_allowed(&headers(None, "api.test")));
@@ -437,12 +320,5 @@ mod tests {
         assert_eq!(config.allowed_headers, ["authorization", "x-*"]);
         let config = config.with_allowed_headers(Vec::<String>::new());
         assert!(config.allowed_headers.is_empty());
-    }
-
-    #[test]
-    fn origin_check_replaces_the_default() {
-        let config = WebSocketConfig::new().with_origin_check(|_| false);
-        assert!(!config.origin_allowed(&headers(Some("https://api.test"), "api.test")));
-        assert!(config.origin_allowed(&headers(None, "api.test")));
     }
 }

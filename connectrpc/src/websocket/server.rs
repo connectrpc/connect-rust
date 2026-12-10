@@ -38,11 +38,11 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tower::Service;
 
+use super::WebSocketConfig;
 use super::wire::{
     self, ClientMarker, Fault, Marker, Outbound, WireError, decode_metadata, encode_metadata,
     is_protocol_header, is_reserved_request_key,
 };
-use super::{WebSocketConfig, WebSocketRpc};
 use crate::codec::CodecFormat;
 use crate::deadline::DeadlinePolicy;
 use crate::dispatcher::Dispatcher;
@@ -148,16 +148,6 @@ impl Drop for SessionGuard {
     }
 }
 
-/// What the service does with a request, given its WebSocket settings.
-pub(crate) enum Route {
-    /// An ordinary Connect, gRPC or gRPC-Web request.
-    Http,
-    /// A request answered without dispatch.
-    Respond(Box<Response<ConnectRpcBody>>),
-    /// A WebSocket handshake for this procedure path.
-    Upgrade(String),
-}
-
 /// Whether `headers` ask for a WebSocket upgrade (WebSocket-Request):
 /// `Connection` carries the `upgrade` token and `Upgrade` the `websocket`
 /// token.
@@ -180,41 +170,6 @@ fn refused_kind(kind: MethodKind) -> Option<&'static str> {
         MethodKind::ClientStreaming | MethodKind::BidiStreaming => None,
         MethodKind::Unary => Some("unary"),
         MethodKind::ServerStreaming => Some("server-streaming"),
-    }
-}
-
-/// Route a request by its upgrade headers and the configured path prefix
-/// (WebSocket-Request). Without a prefix, every path serves both HTTP and
-/// WebSocket; with one, paths under it serve only WebSocket and the rest only
-/// HTTP.
-pub(crate) fn route<B>(config: &WebSocketConfig, req: &Request<B>) -> Route {
-    let upgrade = is_upgrade(req.headers());
-    let path = req.uri().path();
-    let Some(prefix) = config.path_prefix.as_deref() else {
-        return if upgrade {
-            Route::Upgrade(path.to_owned())
-        } else {
-            Route::Http
-        };
-    };
-    match path
-        .strip_prefix(prefix)
-        .filter(|rest| rest.starts_with('/'))
-    {
-        Some(rest) if upgrade => Route::Upgrade(rest.to_owned()),
-        Some(_) => {
-            let mut response = Response::new(ConnectRpcBody::Full(Full::new(Bytes::new())));
-            *response.status_mut() = StatusCode::NOT_FOUND;
-            response
-                .headers_mut()
-                .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-            Route::Respond(Box::new(response))
-        }
-        None if upgrade => Route::Respond(Box::new(reject(
-            StatusCode::BAD_REQUEST,
-            "this path serves Connect over HTTP; WebSocket is served under the configured path prefix",
-        ))),
-        None => Route::Http,
     }
 }
 
@@ -975,7 +930,6 @@ impl Handshake {
                 HeaderValue::from(remaining.min(wire::MAX_TIMEOUT_MILLIS.into()) as u64),
             );
         }
-        extensions.insert(WebSocketRpc);
         extensions.insert(dispatch);
         let mut request = Request::new(());
         *request.method_mut() = Method::POST;

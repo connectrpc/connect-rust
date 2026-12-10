@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
-use super::{WebSocketConfig, WebSocketRpc};
+use super::WebSocketConfig;
 use crate::handler::{
     bidi_streaming_handler_fn, client_streaming_handler_fn, handler_fn, streaming_handler_fn,
 };
@@ -60,18 +60,13 @@ fn router(hang_dropped: Flag) -> Router {
                             .with_trailer("x-ok", "1")
                             .with_trailer("connect-custom", "1"));
                     }
-                    let via = if ctx.extensions().get::<WebSocketRpc>().is_some() {
-                        "ws"
-                    } else {
-                        "http"
-                    };
                     let tenant = ctx
                         .header("acme-tenant")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .to_owned();
                     Ok(
-                        Response::new(StringValue::from(format!("{via}:{tenant}:{}", req.value)))
+                        Response::new(StringValue::from(format!("{tenant}:{}", req.value)))
                             .with_header("x-head", "h")
                             .with_trailer("x-tail", "t"),
                     )
@@ -279,7 +274,6 @@ struct RawResponse {
     status: u16,
     /// The status line and headers, lower-cased.
     head: String,
-    body: Vec<u8>,
 }
 
 /// Send `method` to `path` with `headers` (each a `name: value` line) and
@@ -307,22 +301,7 @@ async fn raw_request(addr: SocketAddr, method: &str, path: &str, headers: &[&str
         .expect("a status line")
         .parse()
         .expect("a numeric status");
-    RawResponse {
-        status,
-        head,
-        body: response[head_end + 4..].to_vec(),
-    }
-}
-
-/// POST an empty Connect unary request to `path`.
-async fn raw_http(addr: SocketAddr, path: &str) -> RawResponse {
-    raw_request(
-        addr,
-        "POST",
-        path,
-        &["Content-Type: application/proto", "Connection: close"],
-    )
-    .await
+    RawResponse { status, head }
 }
 
 type Raw = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
@@ -407,7 +386,7 @@ async fn worked_exchange_under_json() {
         "{m:?}"
     );
     assert!(m.iter().all(|entry| entry[0] != "content-type"), "{m:?}");
-    assert_eq!(messages[1], text(r#"B"ws::7""#));
+    assert_eq!(messages[1], text(r#"B":7""#));
     assert_eq!(
         end_stream(&messages[2]),
         serde_json::json!({"metadata": {"x-tail": ["t"]}})
@@ -436,7 +415,7 @@ async fn worked_exchange_under_proto_mixes_frame_types() {
     assert!(matches!(&messages[0], Message::Text(_)));
     assert_eq!(
         messages[1],
-        Message::Binary(Bytes::from_static(b"B\x0a\x05ws::7"))
+        Message::Binary(Bytes::from_static(b"B\x0a\x02:7"))
     );
     assert!(matches!(&messages[2], Message::Text(_)));
 }
@@ -518,7 +497,7 @@ async fn effective_headers_join_handshake_and_metadata() {
     ws.send(text(r#"B"v""#)).await.unwrap();
     ws.send(text("C")).await.unwrap();
     let (received, code) = read_all(&mut ws).await;
-    assert_eq!(received[1], text(r#"B"ws:hs:v""#));
+    assert_eq!(received[1], text(r#"B"hs:v""#));
     assert_eq!(code, Some(1000));
 }
 
@@ -1265,63 +1244,6 @@ async fn graceful_shutdown_ends_open_sessions() {
         .unwrap()
         .unwrap();
     assert!(hang_dropped.load(Ordering::SeqCst));
-}
-
-#[tokio::test]
-async fn path_prefix_routes_by_url() {
-    let (addr, _) = serve(WebSocketConfig::new().with_path_prefix("ws")).await;
-    let mut ws = raw_connect(
-        addr,
-        "/ws/test.v1.EchoService/Echo",
-        "connectrpc.1+json",
-        None,
-    )
-    .await
-    .unwrap();
-    ws.send(text("M[]")).await.unwrap();
-    ws.send(text(r#"B"p""#)).await.unwrap();
-    ws.send(text("C")).await.unwrap();
-    let (received, code) = read_all(&mut ws).await;
-    assert_eq!(received[1], text(r#"B"ws::p""#));
-    assert_eq!(code, Some(1000));
-
-    let err = raw_connect(addr, "/test.v1.EchoService/Echo", "connectrpc.1+json", None)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, WsError::Http(r) if r.status() == 400));
-    // The prefix does not make a unary procedure eligible.
-    let mut ws = raw_connect(
-        addr,
-        "/ws/test.v1.EchoService/Keep",
-        "connectrpc.1+json",
-        None,
-    )
-    .await
-    .unwrap();
-    ws.send(text("M[]")).await.unwrap();
-    let (received, _) = read_all(&mut ws).await;
-    assert_eq!(end_stream(&received[1])["error"]["code"], "unimplemented");
-    for path in [
-        "/ws/test.v1.EchoService/Echo",
-        "/ws/test.v1.EchoService/Keep",
-        "/ws/test.v1.EchoService/Nope",
-    ] {
-        let response = raw_http(addr, path).await;
-        assert_eq!(response.status, 404, "{path}");
-        assert!(
-            response.head.contains("content-length: 0"),
-            "{path}: {}",
-            response.head
-        );
-        assert!(response.body.is_empty(), "{path}: {:?}", response.body);
-    }
-    // Outside the prefix, plain HTTP reaches the procedures as before; the
-    // prefix alone, with no procedure under it, is not one of its paths.
-    assert_eq!(
-        raw_http(addr, "/test.v1.EchoService/Keep").await.status,
-        200
-    );
-    assert_eq!(raw_http(addr, "/ws").await.status, 404);
 }
 
 #[tokio::test]
