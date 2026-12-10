@@ -17,7 +17,7 @@ use super::{WebSocketConfig, WebSocketRpc};
 use crate::handler::{
     bidi_streaming_handler_fn, client_streaming_handler_fn, handler_fn, streaming_handler_fn,
 };
-use crate::{ConnectError, ConnectRpcService, RequestContext, Response, Router};
+use crate::{ConnectError, ConnectRpcService, DeadlinePolicy, RequestContext, Response, Router};
 
 const SVC: &str = "test.v1.EchoService";
 
@@ -87,6 +87,20 @@ fn router(hang_dropped: Flag) -> Router {
                     (0..n).map(|i| Ok(StringValue::from(i.to_string()))),
                 ))
             }),
+        )
+        .route_client_stream(
+            SVC,
+            "Remaining",
+            client_streaming_handler_fn(
+                |ctx: RequestContext, _requests: crate::ServiceStream<StringValue>| async move {
+                    // The milliseconds left until the deadline the handler sees.
+                    let remaining = match ctx.time_remaining() {
+                        Some(remaining) => remaining.as_millis().to_string(),
+                        None => "none".to_owned(),
+                    };
+                    Response::ok(StringValue::from(remaining))
+                },
+            ),
         )
         .route_client_stream(
             SVC,
@@ -246,8 +260,14 @@ fn trailer(name: &'static str, value: &'static str) -> http::HeaderMap {
 }
 
 async fn serve(config: WebSocketConfig) -> (SocketAddr, Flag) {
+    serve_with_policy(config, DeadlinePolicy::new()).await
+}
+
+async fn serve_with_policy(config: WebSocketConfig, policy: DeadlinePolicy) -> (SocketAddr, Flag) {
     let hang_dropped = Flag::default();
-    let service = ConnectRpcService::new(router(Arc::clone(&hang_dropped))).with_websocket(config);
+    let service = ConnectRpcService::new(router(Arc::clone(&hang_dropped)))
+        .with_websocket(config)
+        .with_deadline_policy(policy);
     let bound = crate::Server::bind("127.0.0.1:0").await.unwrap();
     let addr = bound.local_addr().unwrap();
     tokio::spawn(bound.serve_with_service(service));
@@ -803,6 +823,90 @@ async fn deadline_bounds_the_whole_rpc() {
     assert!(hang_dropped.load(Ordering::SeqCst));
 }
 
+/// Open `Mirror`, whose handler returns its response stream at once, and
+/// send nothing after the opening `M`: only the session can end the RPC.
+async fn idle_mirror(policy: DeadlinePolicy, query: &str) -> (Vec<Message>, Option<u16>, Flag) {
+    let (addr, mirror_dropped) = serve_with_policy(WebSocketConfig::new(), policy).await;
+    let mut ws = raw_connect(
+        addr,
+        &format!("/test.v1.EchoService/Mirror{query}"),
+        "connectrpc.1+json",
+        None,
+    )
+    .await
+    .unwrap();
+    ws.send(text("M[]")).await.unwrap();
+    let (received, code) = read_all(&mut ws).await;
+    (received, code, mirror_dropped)
+}
+
+#[tokio::test]
+async fn the_deadline_policy_maximum_bounds_the_rpc() {
+    let policy = DeadlinePolicy::new().with_max(Duration::from_millis(100));
+    let (received, code, mirror_dropped) = idle_mirror(policy, "?connect-timeout-ms=60000").await;
+    assert_eq!(
+        end_stream(received.last().unwrap())["error"]["code"],
+        "deadline_exceeded"
+    );
+    assert_eq!(code, Some(1000));
+    assert!(mirror_dropped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn the_deadline_policy_default_bounds_an_rpc_without_a_timeout() {
+    let policy = DeadlinePolicy::new().with_default_timeout(Duration::from_millis(100));
+    let (received, code, mirror_dropped) = idle_mirror(policy, "").await;
+    assert_eq!(
+        end_stream(received.last().unwrap())["error"]["code"],
+        "deadline_exceeded"
+    );
+    assert_eq!(code, Some(1000));
+    assert!(mirror_dropped.load(Ordering::SeqCst));
+}
+
+/// What `Remaining` answers: the time left that a handler sees, in
+/// milliseconds, or "none".
+async fn remaining(policy: DeadlinePolicy, query: &str) -> String {
+    let (addr, _) = serve_with_policy(WebSocketConfig::new(), policy).await;
+    let mut ws = raw_connect(
+        addr,
+        &format!("/test.v1.EchoService/Remaining{query}"),
+        "connectrpc.1+json",
+        None,
+    )
+    .await
+    .unwrap();
+    ws.send(text("M[]")).await.unwrap();
+    ws.send(text("C")).await.unwrap();
+    let (received, code) = read_all(&mut ws).await;
+    assert_eq!(received.len(), 3, "{received:?}");
+    assert_eq!(code, Some(1000));
+    let Message::Text(b) = &received[1] else {
+        panic!("{received:?}")
+    };
+    let value: String = serde_json::from_str(b.as_str().strip_prefix('B').unwrap()).unwrap();
+    value
+}
+
+#[tokio::test]
+async fn a_handler_sees_the_moderated_deadline() {
+    let policy = || {
+        DeadlinePolicy::new()
+            .with_max(Duration::from_secs(10))
+            .with_default_timeout(Duration::from_secs(7))
+    };
+    let millis = |value: String| value.parse::<u64>().unwrap();
+    // The value is the time left, so a little under the timeout.
+    let near = |millis: u64, want: u64| (want - 1000..=want).contains(&millis);
+    assert_eq!(remaining(DeadlinePolicy::new(), "").await, "none");
+    let client = millis(remaining(DeadlinePolicy::new(), "?connect-timeout-ms=5000").await);
+    assert!(near(client, 5_000), "{client}");
+    let capped = millis(remaining(policy(), "?connect-timeout-ms=60000").await);
+    assert!(near(capped, 10_000), "{capped}");
+    let default = millis(remaining(policy(), "").await);
+    assert!(near(default, 7_000), "{default}");
+}
+
 #[tokio::test]
 async fn closing_before_s_cancels_the_handler() {
     let (addr, hang_dropped) = serve(WebSocketConfig::new()).await;
@@ -1056,8 +1160,7 @@ async fn keep_alive_hangs_up_on_a_silent_client() {
 async fn keep_alive_hangs_up_on_a_client_that_sends_but_never_reads() {
     let config = WebSocketConfig::new()
         .with_keep_alive(Some(Duration::from_millis(20)))
-        .with_keep_alive_timeout(Duration::from_millis(60))
-        .with_max_timeout(None);
+        .with_keep_alive_timeout(Duration::from_millis(60));
     let (addr, mirror_dropped) = serve(config).await;
     let mut ws = raw_connect(
         addr,

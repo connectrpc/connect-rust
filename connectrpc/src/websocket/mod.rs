@@ -124,8 +124,6 @@ pub const SUBPROTOCOL_JSON: &str = wire::SUBPROTOCOL_JSON;
 #[non_exhaustive]
 pub struct WebSocketRpc;
 
-/// The default for [`WebSocketConfig::with_max_timeout`]: one hour.
-pub const DEFAULT_MAX_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// The default for [`WebSocketConfig::with_keep_alive`]: 30 seconds.
 pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// The default for [`WebSocketConfig::with_keep_alive_timeout`]: five
@@ -139,14 +137,15 @@ type OriginCheck = Arc<dyn Fn(&http::HeaderMap) -> bool + Send + Sync>;
 /// Server-side settings for Connect over WebSocket.
 ///
 /// The defaults are the safe ones: same-host origins only, an empty header
-/// allow list, an hour's maximum RPC duration, and a Ping every 30 seconds.
+/// allow list, 30 seconds for the client's opening message, and a Ping every
+/// 30 seconds. An RPC's deadline is the client's timeout as moderated by the
+/// service's [`DeadlinePolicy`](crate::DeadlinePolicy), as over HTTP.
 #[derive(Clone)]
 pub struct WebSocketConfig {
     pub(crate) path_prefix: Option<String>,
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) origin_check: Option<OriginCheck>,
     pub(crate) allowed_headers: Vec<http::HeaderName>,
-    pub(crate) max_timeout: Option<Duration>,
     pub(crate) opening_timeout: Option<Duration>,
     pub(crate) keep_alive_interval: Option<Duration>,
     pub(crate) keep_alive_timeout: Duration,
@@ -159,7 +158,6 @@ impl std::fmt::Debug for WebSocketConfig {
             .field("allowed_origins", &self.allowed_origins)
             .field("origin_check", &self.origin_check.as_ref().map(|_| ".."))
             .field("allowed_headers", &self.allowed_headers)
-            .field("max_timeout", &self.max_timeout)
             .field("opening_timeout", &self.opening_timeout)
             .field("keep_alive_interval", &self.keep_alive_interval)
             .field("keep_alive_timeout", &self.keep_alive_timeout)
@@ -182,7 +180,6 @@ impl WebSocketConfig {
             allowed_origins: Vec::new(),
             origin_check: None,
             allowed_headers: Vec::new(),
-            max_timeout: Some(DEFAULT_MAX_TIMEOUT),
             opening_timeout: Some(DEFAULT_OPENING_TIMEOUT),
             keep_alive_interval: Some(DEFAULT_KEEP_ALIVE_INTERVAL),
             keep_alive_timeout: DEFAULT_KEEP_ALIVE_TIMEOUT,
@@ -303,27 +300,15 @@ impl WebSocketConfig {
         self
     }
 
-    /// Bound every RPC over WebSocket, whatever deadline the client asked
-    /// for; the effective deadline is the shorter of the two. `None` or zero
-    /// removes the bound, leaving only the client's deadline and the
-    /// service's [`DeadlinePolicy`](crate::DeadlinePolicy).
-    ///
-    /// The bound keeps a client that stops participating mid-RPC from
-    /// holding a connection; [`with_opening_timeout`](Self::with_opening_timeout)
-    /// covers one that never starts. The default, [`DEFAULT_MAX_TIMEOUT`], is
-    /// long because long-lived streams are what this transport is for.
-    #[must_use]
-    pub fn with_max_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
-        self.max_timeout = timeout.into().filter(|timeout| !timeout.is_zero());
-        self
-    }
-
     /// How long the server waits for the client's opening metadata message
     /// before ending the RPC with `deadline_exceeded`. `None` or zero leaves
     /// only the RPC deadline. Defaults to [`DEFAULT_OPENING_TIMEOUT`].
     ///
     /// A client that upgrades and then sends nothing still answers Pings, so
-    /// keep-alive does not catch it; this bound does.
+    /// keep-alive does not catch it; this bound does. To bound the RPC after
+    /// that, set a default timeout and a maximum on the service's
+    /// [`DeadlinePolicy`](crate::DeadlinePolicy); without a default timeout,
+    /// an RPC whose client set no timeout has no deadline.
     #[must_use]
     pub fn with_opening_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
         self.opening_timeout = timeout.into().filter(|timeout| !timeout.is_zero());
@@ -351,7 +336,8 @@ impl WebSocketConfig {
     ///
     /// While the handler leaves a request message unread, the server stops
     /// reading the connection, so it cannot tell a slow handler from a dead
-    /// client; the timer pauses, and the RPC's deadline bounds the wait.
+    /// client; the timer pauses, and only the RPC's deadline, if it has one,
+    /// bounds the wait.
     #[must_use]
     pub fn with_keep_alive_timeout(mut self, timeout: Duration) -> Self {
         self.keep_alive_timeout = timeout;

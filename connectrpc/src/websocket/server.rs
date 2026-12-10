@@ -44,6 +44,7 @@ use super::wire::{
 };
 use super::{WebSocketConfig, WebSocketRpc};
 use crate::codec::CodecFormat;
+use crate::deadline::DeadlinePolicy;
 use crate::dispatcher::Dispatcher;
 use crate::envelope::{EnvelopeAssembler, flags};
 use crate::error::ConnectError;
@@ -495,7 +496,7 @@ impl Session {
         handshake: Handshake,
         mut shutdown: Option<watch::Receiver<bool>>,
     ) -> End {
-        let (deadline, opening_deadline) = match handshake.deadlines() {
+        let (deadline, opening_deadline) = match handshake.deadlines(service.deadline_policy()) {
             Ok(deadlines) => deadlines,
             Err(err) => return End::Fail(err, CloseCode::Normal),
         };
@@ -567,7 +568,6 @@ impl Session {
                         &mut pending_handshake,
                         &mut inbound,
                         &mut out,
-                        deadline,
                     );
                     if let Err(end) = read {
                         return end;
@@ -614,7 +614,6 @@ impl Session {
         handshake: &mut Option<Handshake>,
         inbound: &mut Inbound,
         out: &mut Outflow,
-        deadline: Option<Instant>,
     ) -> Result<(), End> {
         let message = match message {
             Some(Ok(Message::Close(_))) | None => return Err(End::Canceled),
@@ -632,7 +631,7 @@ impl Session {
         };
         match handshake.take() {
             Some(handshake) => {
-                out.response = Some(self.open(service, handshake, message, inbound, deadline)?);
+                out.response = Some(self.open(service, handshake, message, inbound)?);
             }
             None => receive(inbound, message)?,
         }
@@ -646,7 +645,6 @@ impl Session {
         handshake: Handshake,
         message: wire::WireMessage,
         inbound: &mut Inbound,
-        deadline: Option<Instant>,
     ) -> Result<ResponseFuture, End> {
         if message.marker != ClientMarker::Metadata {
             return Err(WireError::protocol(
@@ -654,7 +652,7 @@ impl Session {
             )
             .into());
         }
-        let request = handshake.into_request(&message.payload, self.dispatch.clone(), deadline)?;
+        let request = handshake.into_request(&message.payload, self.dispatch.clone())?;
         let (tx, rx) = mpsc::channel(REQUEST_QUEUE);
         inbound.tx = Some(tx);
         let body = RequestBody {
@@ -881,9 +879,13 @@ fn receive(inbound: &mut Inbound, message: wire::WireMessage) -> Result<(), End>
 }
 
 impl Handshake {
-    /// The RPC's deadline (§11.1), and the earlier one by which the opening
-    /// `M` must arrive. A timeout the RPC cannot run under is the error.
-    fn deadlines(&self) -> Result<(Option<Instant>, Option<Instant>), ConnectError> {
+    /// The RPC's deadline (§11.1), which is the client's timeout moderated by
+    /// `policy`, and the earlier one by which the opening `M` must arrive.
+    /// A timeout the RPC cannot run under is the error.
+    fn deadlines(
+        &self,
+        policy: &DeadlinePolicy,
+    ) -> Result<(Option<Instant>, Option<Instant>), ConnectError> {
         let client_timeout = match self.timeout.clone()? {
             Some(Duration::ZERO) => {
                 return Err(ConnectError::deadline_exceeded(
@@ -892,10 +894,8 @@ impl Handshake {
             }
             timeout => timeout,
         };
-        let limit = [client_timeout, self.config.max_timeout]
-            .into_iter()
-            .flatten()
-            .min();
+        let path = self.procedure.strip_prefix('/').unwrap_or(&self.procedure);
+        let limit = policy.moderate(client_timeout, path);
         let deadline = limit.and_then(|limit| self.accepted_at.checked_add(limit));
         let opening = self
             .config
@@ -913,15 +913,15 @@ impl Handshake {
         self,
         metadata: &[u8],
         dispatch: WebSocketDispatch,
-        deadline: Option<Instant>,
     ) -> Result<Request<()>, WireError> {
         let Self {
+            accepted_at,
+            timeout,
             mut headers,
             mut extensions,
             procedure,
             codec,
             config,
-            ..
         } = self;
         let metadata = decode_metadata(metadata)?;
         for (name, _) in &metadata {
@@ -957,8 +957,15 @@ impl Handshake {
             _ => "application/connect+proto",
         };
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-        if let Some(deadline) = deadline {
-            let remaining = deadline
+        // The header carries what is left of the client's timeout, as over
+        // HTTP, not the session's deadline: the dispatcher moderates it with
+        // the same policy. A bad timeout already failed in `deadlines`.
+        let client_deadline = timeout
+            .ok()
+            .flatten()
+            .and_then(|timeout| accepted_at.checked_add(timeout));
+        if let Some(client_deadline) = client_deadline {
+            let remaining = client_deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis();
             headers.insert(
@@ -1148,12 +1155,14 @@ impl Body for RequestBody {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use buffa_types::google::protobuf::StringValue;
     use bytes::Bytes;
     use futures::StreamExt;
 
     use super::{Handshake, WebSocketConfig, WebSocketDispatch, refused_keys_message};
-    use crate::{CodecFormat, ConnectError, RequestContext};
+    use crate::{CodecFormat, ConnectError, DeadlinePolicy, RequestContext};
 
     /// The effective headers, sorted by name, for a handshake with the
     /// headers `x-both` and `x-hs` (twice) and the client's `metadata`, or
@@ -1175,7 +1184,7 @@ mod tests {
                 .into(),
         };
         let request = handshake
-            .into_request(metadata.as_bytes(), WebSocketDispatch::default(), None)
+            .into_request(metadata.as_bytes(), WebSocketDispatch::default())
             .map_err(|err| err.error.message.unwrap_or_default())?;
         let mut headers: Vec<String> = request
             .headers()
@@ -1185,6 +1194,73 @@ mod tests {
             .collect();
         headers.sort_by(|a, b| a.split('=').next().cmp(&b.split('=').next()));
         Ok(headers.join(" "))
+    }
+
+    /// A handshake for the `Echo` procedure, accepted now, whose client
+    /// asked for the timeout `client`, with no headers and no opening
+    /// timeout.
+    fn handshake_with_timeout(client: Option<Duration>) -> Handshake {
+        Handshake {
+            accepted_at: tokio::time::Instant::now(),
+            timeout: Ok(client),
+            codec: CodecFormat::Proto,
+            procedure: "/test.v1.EchoService/Echo".to_owned(),
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::new(),
+            config: WebSocketConfig::new().with_opening_timeout(None).into(),
+        }
+    }
+
+    /// How long after the handshake the session ends an RPC, for a client
+    /// timeout under `policy`.
+    fn session_limit(policy: &DeadlinePolicy, client: Option<Duration>) -> Option<Duration> {
+        let handshake = handshake_with_timeout(client);
+        let (deadline, opening) = handshake.deadlines(policy).unwrap();
+        assert_eq!(opening, None);
+        deadline.map(|deadline| deadline - handshake.accepted_at)
+    }
+
+    #[test]
+    fn the_deadline_policy_moderates_the_session_deadline() {
+        let secs = Duration::from_secs;
+        // Without a policy the client's timeout is the only bound.
+        let unset = DeadlinePolicy::new();
+        assert_eq!(session_limit(&unset, None), None);
+        assert_eq!(session_limit(&unset, Some(secs(60))), Some(secs(60)));
+
+        let policy = DeadlinePolicy::new()
+            .with_min(secs(2))
+            .with_max(secs(10))
+            .with_default_timeout(secs(7));
+        assert_eq!(session_limit(&policy, None), Some(secs(7)));
+        assert_eq!(session_limit(&policy, Some(secs(1))), Some(secs(2)));
+        assert_eq!(session_limit(&policy, Some(secs(5))), Some(secs(5)));
+        assert_eq!(session_limit(&policy, Some(secs(60))), Some(secs(10)));
+    }
+
+    #[test]
+    fn a_zero_timeout_is_refused_whatever_the_deadline_policy() {
+        let policy = DeadlinePolicy::new().with_min(Duration::from_secs(2));
+        let err = handshake_with_timeout(Some(Duration::ZERO))
+            .deadlines(&policy)
+            .unwrap_err();
+        assert_eq!(err.code, crate::ErrorCode::DeadlineExceeded);
+    }
+
+    #[test]
+    fn the_timeout_header_is_the_clients_timeout() {
+        let timeout_header = |client: Option<Duration>| -> Option<u64> {
+            let request = handshake_with_timeout(client)
+                .into_request(b"[]", WebSocketDispatch::default())
+                .unwrap();
+            let header = request.headers().get("connect-timeout-ms")?;
+            Some(header.to_str().unwrap().parse().unwrap())
+        };
+        // Without a client timeout there is no header.
+        assert_eq!(timeout_header(None), None);
+        // The value is the time left, so a little under the timeout.
+        let millis = timeout_header(Some(Duration::from_secs(5))).unwrap();
+        assert!((4_000..=5_000).contains(&millis), "{millis}");
     }
 
     #[test]
