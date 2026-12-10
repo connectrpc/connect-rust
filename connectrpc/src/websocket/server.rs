@@ -1,8 +1,8 @@
-//! The Connect-over-WebSocket session.
+//! The WebSocket streaming session.
 //!
 //! A handshake is validated and answered with `101` from inside
 //! [`ConnectRpcService::call`]; the session then runs in its own task. It
-//! reads the client's opening metadata message, then dispatches the RPC by
+//! reads the client's `M` message, then dispatches the RPC by
 //! handing the same service a synthesized Connect streaming request, whose
 //! body is fed from the client's `B` and `C` messages. The streaming
 //! response that comes back is translated into `M`, `B` and `S` messages.
@@ -60,7 +60,7 @@ const REQUEST_QUEUE: usize = 1;
 const WRITE_BATCH: usize = 64 * 1024;
 
 /// Marks a request a session synthesized, and carries back a request message
-/// that did not decode (§6.1).
+/// that did not decode (Protocol Errors).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WebSocketDispatch {
     undecodable: Arc<OnceLock<String>>,
@@ -158,8 +158,9 @@ pub(crate) enum Route {
     Upgrade(String),
 }
 
-/// Whether `headers` ask for a WebSocket upgrade (§4.1): `Connection`
-/// carries the `upgrade` token and `Upgrade` the `websocket` token.
+/// Whether `headers` ask for a WebSocket upgrade (WebSocket-Request):
+/// `Connection` carries the `upgrade` token and `Upgrade` the `websocket`
+/// token.
 pub(crate) fn is_upgrade(headers: &http::HeaderMap) -> bool {
     wire::header_has_token(headers, &header::CONNECTION, "upgrade")
         && wire::header_has_token(headers, &header::UPGRADE, "websocket")
@@ -183,8 +184,9 @@ fn refused_kind(kind: MethodKind) -> Option<&'static str> {
 }
 
 /// Route a request by its upgrade headers and the configured path prefix
-/// (§4.2). Without a prefix, every path serves both bindings; with one,
-/// paths under it serve only WebSocket and the rest only HTTP.
+/// (WebSocket-Request). Without a prefix, every path serves both HTTP and
+/// WebSocket; with one, paths under it serve only WebSocket and the rest only
+/// HTTP.
 pub(crate) fn route<B>(config: &WebSocketConfig, req: &Request<B>) -> Route {
     let upgrade = is_upgrade(req.headers());
     let path = req.uri().path();
@@ -227,9 +229,10 @@ fn reject(status: StatusCode, message: impl Into<Bytes>) -> Response<ConnectRpcB
 }
 
 /// Validate a handshake and, if it is acceptable, answer it with `101` and
-/// start the session. Connection-level failures are HTTP statuses (§4.5);
-/// RPC-level failures, including a procedure that is not served over
-/// WebSocket, are reported in-band once the session is open.
+/// start the session. Connection-level failures are HTTP statuses; RPC-level
+/// failures, including a procedure that is not served over WebSocket, are
+/// reported in-band once the session is open (Handshake Failures and In-Band
+/// Rejections).
 pub(crate) fn accept<D, B>(
     service: ConnectRpcService<D>,
     config: Arc<WebSocketConfig>,
@@ -299,7 +302,7 @@ where
     let Some(on_upgrade) = parts.extensions.remove::<OnUpgrade>() else {
         if parts.version == http::Version::HTTP_11 {
             tracing::error!(
-                "Connect over WebSocket needs a server that supports HTTP/1.1 upgrades; \
+                "WebSocket streaming needs a server that supports HTTP/1.1 upgrades; \
                  this request carries no upgrade handle"
             );
             return reject(
@@ -317,14 +320,15 @@ where
         .extensions
         .remove::<SessionTracker>()
         .map(|tracker| tracker.guard());
-    // A browser can read an `S` but not a refused handshake (§4.5).
+    // A browser can read an `S` but not a refused handshake (Handshake
+    // Failures and In-Band Rejections).
     let timeout = match method_kind(service.dispatcher(), &procedure) {
         None => Err(ConnectError::unimplemented(format!(
             "method not found: {procedure}"
         ))),
         Some(kind) => match refused_kind(kind) {
             Some(refused) => Err(ConnectError::unimplemented(format!(
-                "{procedure} is {refused}; Connect over WebSocket serves only \
+                "{procedure} is {refused}; WebSocket streaming serves only \
                  client- and bidi-streaming procedures, so call it over HTTP"
             ))),
             None => wire::parse_timeout_param(parts.uri.query()),
@@ -354,7 +358,8 @@ where
 /// What the session keeps from the handshake.
 struct Handshake {
     accepted_at: Instant,
-    /// The client's timeout, or why the RPC is refused in-band (§4.5).
+    /// The client's timeout, or why the RPC is refused in-band (Handshake
+    /// Failures and In-Band Rejections).
     timeout: Result<Option<Duration>, ConnectError>,
     codec: CodecFormat,
     procedure: String,
@@ -379,7 +384,8 @@ impl From<WireError> for End {
     fn from(err: WireError) -> Self {
         let code = err.fault.close_code();
         match err.fault {
-            // The peer cannot be trusted to read a text message (§6.1).
+            // The peer cannot be trusted to read a text message
+            // (WebSocket-Message).
             Fault::Encoding => End::Abort(code, err.error.message.unwrap_or_default()),
             Fault::Protocol | Fault::TooLarge => End::Fail(err.error, code),
         }
@@ -526,7 +532,7 @@ impl Session {
                 biased;
                 () = &mut deadline_sleep => {
                     let message = if opening {
-                        "no Leading-Metadata message arrived before the opening timeout"
+                        "no M message arrived before the opening timeout"
                     } else {
                         "the RPC deadline expired"
                     };
@@ -605,7 +611,7 @@ impl Session {
         }
     }
 
-    /// Take what the client sent: the opening `M` dispatches the RPC, and
+    /// Take what the client sent: the `M` message dispatches the RPC, and
     /// later messages feed its request stream.
     fn on_message<D: Dispatcher>(
         &mut self,
@@ -638,7 +644,7 @@ impl Session {
         Ok(())
     }
 
-    /// Dispatch the RPC once its opening `M` arrives.
+    /// Dispatch the RPC once its `M` message arrives.
     fn open<D: Dispatcher>(
         &mut self,
         service: &ConnectRpcService<D>,
@@ -647,10 +653,7 @@ impl Session {
         inbound: &mut Inbound,
     ) -> Result<ResponseFuture, End> {
         if message.marker != ClientMarker::Metadata {
-            return Err(WireError::protocol(
-                "the first message must be a Leading-Metadata ('M') message",
-            )
-            .into());
+            return Err(WireError::protocol("the first message must be an M message").into());
         }
         let request = handshake.into_request(&message.payload, self.dispatch.clone())?;
         let (tx, rx) = mpsc::channel(REQUEST_QUEUE);
@@ -852,12 +855,10 @@ impl Session {
     }
 }
 
-/// Take one message after the opening `M`.
+/// Take one message after the `M` message.
 fn receive(inbound: &mut Inbound, message: wire::WireMessage) -> Result<(), End> {
     match message.marker {
-        ClientMarker::Metadata => {
-            Err(WireError::protocol("a second Leading-Metadata ('M') message").into())
-        }
+        ClientMarker::Metadata => Err(WireError::protocol("a second M message").into()),
         _ if inbound.client_done => {
             Err(WireError::protocol("a message after the Client-End-Stream ('C') message").into())
         }
@@ -879,9 +880,9 @@ fn receive(inbound: &mut Inbound, message: wire::WireMessage) -> Result<(), End>
 }
 
 impl Handshake {
-    /// The RPC's deadline (§11.1), which is the client's timeout moderated by
-    /// `policy`, and the earlier one by which the opening `M` must arrive.
-    /// A timeout the RPC cannot run under is the error.
+    /// The RPC's deadline (Deadlines and Keepalive), which is the client's
+    /// timeout moderated by `policy`, and the earlier one by which the `M`
+    /// message must arrive. A timeout the RPC cannot run under is the error.
     fn deadlines(
         &self,
         policy: &DeadlinePolicy,
@@ -906,9 +907,10 @@ impl Handshake {
     }
 
     /// The request the service dispatches, whose headers are the RPC's
-    /// effective headers (§7.1, §7.3): the handshake's, less the ones that
-    /// describe the connection, with the client's metadata, which replaces
-    /// handshake headers of the same name. A key must be on the allow list.
+    /// effective headers (Request Metadata and Allow List): the handshake's,
+    /// less the ones that describe the connection, with the client's metadata,
+    /// which replaces handshake headers of the same name. A key must be on the
+    /// allow list.
     fn into_request(
         self,
         metadata: &[u8],
@@ -986,7 +988,8 @@ impl Handshake {
     }
 }
 
-/// The keep-alive Pings, and how long the client may stay silent (§4.6).
+/// The keep-alive Pings, and how long the client may stay silent (Deadlines
+/// and Keepalive).
 struct KeepAlive {
     ticker: Option<tokio::time::Interval>,
     silence_limit: Option<Duration>,
@@ -1029,8 +1032,9 @@ impl KeepAlive {
 const MAX_REFUSED_KEYS: usize = 10;
 
 /// The protocol error for metadata keys that are not on the allow list
-/// (§7.3), in the order the client sent them. The metadata can hold many
-/// keys, so the message names the first ten and counts the rest.
+/// (Request Metadata and Allow List), in the order the client sent them. The
+/// metadata can hold many keys, so the message names the first ten and counts
+/// the rest.
 fn refused_keys_message(refused: &[&str]) -> String {
     let named: Vec<String> = refused
         .iter()
@@ -1050,8 +1054,9 @@ fn refused_keys_message(refused: &[&str]) -> String {
     }
 }
 
-/// Handshake headers that describe the connection, not the RPC (§7.1). The
-/// `content-` ones would describe a handshake body, and the RPC has its own.
+/// Handshake headers that describe the connection, not the RPC (Request
+/// Metadata and Allow List). The `content-` ones would describe a handshake
+/// body, and the RPC has its own.
 fn is_connection_header(name: &str) -> bool {
     is_protocol_header(name)
         || matches!(
@@ -1062,7 +1067,8 @@ fn is_connection_header(name: &str) -> bool {
 }
 
 /// The first response header under a `connect-` name that the handler set,
-/// which a server must not send (§7.4). The service sets the encoding ones.
+/// which a server must not send (Response Metadata). The service sets the
+/// encoding ones.
 fn handler_connect_header(headers: &http::HeaderMap) -> Option<&HeaderName> {
     headers.keys().find(|name| {
         name.as_str().starts_with("connect-")

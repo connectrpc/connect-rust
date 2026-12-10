@@ -621,7 +621,7 @@ impl std::error::Error for ConnectError {
 }
 
 /// The cause of a `ConnectError` reporting a message that failed to decode.
-/// Connect over WebSocket ends such an RPC as a protocol error, so the
+/// WebSocket streaming ends such an RPC as a protocol error, so the
 /// session needs to tell it apart from a handler's own `invalid_argument`.
 #[derive(Debug)]
 struct UndecodableMessage(Box<dyn std::error::Error + Send + Sync>);

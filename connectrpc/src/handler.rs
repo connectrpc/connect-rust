@@ -683,7 +683,8 @@ where
 
 /// Decode each message of a request stream with `decode`. One that fails to
 /// decode is reported to the WebSocket session behind `ctx`, if any, which
-/// then ends the RPC as a protocol error (§6.1) whatever the handler does.
+/// then ends the RPC as a protocol error (Protocol Errors) whatever the
+/// handler does.
 fn decode_stream_with<T, F>(
     requests: BoxStream<Result<Bytes, ConnectError>>,
     ctx: &RequestContext,

@@ -1,6 +1,6 @@
-# Server conformance test configuration for Connect over WebSocket
+# Server conformance test configuration for WebSocket streaming
 #
-# Connect over WebSocket needs HTTP/1.1, since the handshake is an HTTP/1.1
+# WebSocket streaming needs HTTP/1.1, since the handshake is an HTTP/1.1
 # upgrade. It is tested only with identity compression, because WebSocket
 # compresses at its own layer. The server serves it only on client- and
 # bidi-streaming procedures, so only those stream types are listed. The

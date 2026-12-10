@@ -315,11 +315,11 @@ tasks:
           -- "{{.SERVER_BIN}}"
 
   conformance:test-connect-websocket:
-    desc: Run server conformance tests for Connect over WebSocket (needs a runner that knows supports_websocket; set CONFORMANCE_BIN)
+    desc: Run server conformance tests for WebSocket streaming (needs a runner that knows supports_websocket; set CONFORMANCE_BIN)
     deps: [conformance:download, conformance:build]
     cmds:
       - |
-        echo "Running Connect-over-WebSocket server conformance tests..."
+        echo "Running WebSocket streaming server conformance tests..."
         echo ""
         RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
           --conf "{{.ROOT_DIR}}/conformance/config/connect-websocket.yaml" \

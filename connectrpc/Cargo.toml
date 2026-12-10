@@ -77,7 +77,7 @@ tracing = { workspace = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 
-# Optional: Connect-over-WebSocket
+# Optional: WebSocket streaming
 tokio-tungstenite = { workspace = true, optional = true }
 
 # Optional: Axum integration
@@ -166,7 +166,7 @@ client-tls = [
 # Convenience meta-feature: enable both server and client TLS
 tls = ["server-tls", "client-tls"]
 
-# Connect over WebSocket, served on client- and bidi-streaming procedures of a
+# WebSocket streaming, served on client- and bidi-streaming procedures of a
 # service built with `with_websocket`. The upgrade comes from whatever
 # hyper-based server hosts the service. There is no WebSocket client
 # transport.

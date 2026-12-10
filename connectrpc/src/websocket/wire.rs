@@ -1,5 +1,5 @@
-//! The Connect-over-WebSocket wire format the server session speaks: message
-//! markers, the Leading-Metadata JSON object, the names a client may not set,
+//! The WebSocket streaming wire format the server session speaks: message
+//! markers, the JSON array of an `M` message, the names a client may not set,
 //! and the frames the server writes.
 
 use std::cell::Cell;
@@ -52,17 +52,17 @@ pub(crate) enum ClientMarker {
 /// What kind of mistake a peer made. It selects the close code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fault {
-    /// A protocol error (§5): reported in `S` by a server.
+    /// A protocol error (Protocol Errors): reported in `S` by a server.
     Protocol,
-    /// A text message that is not UTF-8 (§6.1): the connection fails with
-    /// 1007 and no `S`.
+    /// A text message that is not UTF-8 (WebSocket-Message): the connection
+    /// fails with 1007 and no `S`.
     Encoding,
-    /// A message over the size limit (§12.1).
+    /// A message over the size limit (Compression and Size Limits).
     TooLarge,
 }
 
 impl Fault {
-    /// The close code the server sends for this fault (§13).
+    /// The close code the server sends for this fault (Connection Closure).
     pub(crate) fn close_code(self) -> CloseCode {
         match self {
             Self::Protocol => CloseCode::Protocol,
@@ -81,7 +81,8 @@ pub(crate) struct WireError {
 
 impl WireError {
     /// A fault in the client's messages. A protocol error is reported as
-    /// `internal` (§5), and an oversized message as `resource_exhausted`.
+    /// `internal` (Protocol Errors), and an oversized message as
+    /// `resource_exhausted`.
     pub(crate) fn new(fault: Fault, message: impl Into<String>) -> Self {
         let code = match fault {
             Fault::TooLarge => ErrorCode::ResourceExhausted,
@@ -99,7 +100,7 @@ impl WireError {
     }
 
     /// A `B` payload that did not decode: a protocol error, but reported as
-    /// `invalid_argument` to match Connect over HTTP (§6.1).
+    /// `invalid_argument` to match Connect over HTTP (Protocol Errors).
     pub(crate) fn undecodable(message: impl Into<String>) -> Self {
         Self {
             fault: Fault::Protocol,
@@ -134,10 +135,10 @@ pub(crate) struct WireMessage {
 /// Classify a data message a client sent under `codec`. `Ok(None)` is a
 /// control message (Ping, Pong, Close, raw frame), which carries no marker.
 ///
-/// Every rule of the spec's §5 and §6.1 that can be checked without
-/// connection state is checked here: the marker, the direction, the frame
-/// type for the marker and codec, and the payloads a marker must or must
-/// not have.
+/// Every rule of the spec's WebSocket-Message section that can be checked
+/// without connection state is checked here: the marker, the direction, the
+/// frame type for the marker and codec, and the payloads a marker must or
+/// must not have.
 pub(crate) fn classify(
     message: Message,
     codec: CodecFormat,
@@ -320,8 +321,9 @@ fn may_have_connect_key(json: &[u8]) -> bool {
 }
 
 /// Fail an End-of-Stream payload whose metadata has a `connect-` key, which a
-/// server must not send (§9): the keys are left out, and the error `error`
-/// builds from the first key replaces the payload's. `None` if there is none.
+/// server must not send (Response Metadata): the keys are left out, and the
+/// error `error` builds from the first key replaces the payload's. `None` if
+/// there is none.
 pub(crate) fn fail_connect_metadata(
     json: &[u8],
     error: impl FnOnce(&str) -> Bytes,
@@ -342,7 +344,8 @@ pub(crate) fn fail_connect_metadata(
 }
 
 /// An End-of-Stream payload without the `connect-` metadata keys a server
-/// must not send (§9). It is parsed only when one may be present.
+/// must not send (Response Metadata). It is parsed only when one may be
+/// present.
 pub(crate) fn without_connect_metadata(json: Bytes) -> Bytes {
     if !may_have_connect_key(&json) {
         return json;
@@ -358,10 +361,11 @@ pub(crate) fn without_connect_metadata(json: Bytes) -> Bytes {
 
 /// Read and discard until the peer closes, `byte_limit` bytes have been
 /// read or the drain window passes, so that a TCP reset over unread data
-/// cannot destroy what was sent (§13.2), and so that tungstenite answers the
-/// peer's Close. The byte limit keeps the bytes read past an oversized
-/// message within a bounded margin (§12). After a read error tungstenite
-/// reads nothing more, so the raw connection is drained instead.
+/// cannot destroy what was sent (Connection Closure), and so that tungstenite
+/// answers the peer's Close. The byte limit keeps the bytes read past an
+/// oversized message within a bounded margin (Compression and Size Limits).
+/// After a read error tungstenite reads nothing more, so the raw connection
+/// is drained instead.
 pub(crate) async fn drain<T>(
     sink: SplitSink<WebSocketStream<T>, Message>,
     mut stream: SplitStream<WebSocketStream<T>>,
@@ -414,21 +418,22 @@ pub(crate) fn envelope(flag: u8, payload: &[u8]) -> Result<Bytes, ConnectError> 
 }
 
 // ============================================================================
-// Leading-Metadata
+// Metadata
 // ============================================================================
 
-/// The most values a Leading-Metadata message may carry. It keeps a peer's
-/// metadata well inside a `HeaderMap`'s capacity, past which it panics.
+/// The most values an `M` message may carry. This limit is the
+/// implementation's, not the protocol's: it keeps a peer's metadata well
+/// inside a `HeaderMap`'s capacity, past which it panics.
 pub(crate) const MAX_METADATA_VALUES: usize = 1024;
 
 /// The most entries and strings that metadata within [`MAX_METADATA_VALUES`]
 /// can hold: one entry and key per value.
 const MAX_METADATA_ITEMS: usize = 3 * MAX_METADATA_VALUES;
 
-/// Decode a Leading-Metadata payload into header entries, enforcing §7.3.1:
-/// an array of entries, each a key and at least one value, keys that are
-/// lower-case field names and appear once, and values of visible ASCII,
-/// space and tab, trimmed of surrounding whitespace.
+/// Decode the payload of an `M` message into header entries, enforcing the
+/// rules of WebSocket-Metadata: an array of entries, each a key and at least
+/// one value, keys that are lower-case field names and appear once, and values
+/// of visible ASCII, space and tab, trimmed of surrounding whitespace.
 ///
 /// A `-bin` value is not checked for base64 here: the spec leaves that
 /// to the application that decodes it.
@@ -598,9 +603,9 @@ fn metadata_value(value: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(value.trim_matches([' ', '\t'])).ok()
 }
 
-/// Encode `headers` as a Leading-Metadata array, leaving out names `skip`
+/// Encode `headers` as the payload of an `M` message, leaving out names `skip`
 /// rejects and values that are not text. Values are trimmed, and `-bin` ones
-/// unpadded (§7.3.1).
+/// unpadded (WebSocket-Metadata).
 pub(crate) fn encode_metadata(headers: &HeaderMap, skip: impl Fn(&HeaderName) -> bool) -> Bytes {
     let mut entries = Vec::new();
     for name in headers.keys().filter(|name| !skip(name)) {
@@ -629,7 +634,7 @@ pub(crate) fn encode_metadata(headers: &HeaderMap, skip: impl Fn(&HeaderName) ->
 }
 
 // ============================================================================
-// Reserved request metadata names (§7.3.2)
+// Reserved request metadata names (Request Metadata and Allow List)
 // ============================================================================
 
 const FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
@@ -659,7 +664,7 @@ const FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
     "x-method-override",
 ];
 
-/// Whether a client may not set `name` in its Leading-Metadata message,
+/// Whether a client may not set `name` in its `M` message,
 /// whatever the server's allow list says. `name` is already lower-case, as
 /// `HeaderName` always is.
 pub(crate) fn is_reserved_request_key(name: &str) -> bool {
@@ -669,8 +674,9 @@ pub(crate) fn is_reserved_request_key(name: &str) -> bool {
         || name.starts_with("sec-")
 }
 
-/// Whether a name is one the protocol controls (§7.3.2), so a client may
-/// not set it and the server leaves it out of the metadata it sends.
+/// Whether a name is one the protocol controls (Request Metadata and Allow
+/// List), so a client may not set it and the server leaves it out of the
+/// metadata it sends.
 pub(crate) fn is_protocol_header(name: &str) -> bool {
     name.starts_with("connect-") || matches!(name, "content-type" | "content-encoding")
 }
@@ -687,13 +693,14 @@ pub(crate) const SUBPROTOCOL_JSON: &str = "connectrpc.1+json";
 /// The query parameter that carries a client's deadline.
 pub(crate) const TIMEOUT_PARAM: &str = "connect-timeout-ms";
 
-/// The longest deadline the parameter can carry: ten decimal digits (§11).
+/// The longest deadline the parameter can carry: ten decimal digits
+/// (Deadlines and Keepalive).
 pub(crate) const MAX_TIMEOUT_MILLIS: u64 = 9_999_999_999;
 
-/// Select the codec for a handshake (§4.3): the first offered token whose
-/// codec this server supports, skipping any it does not recognize. Tokens
-/// are matched case-sensitively. Returns the codec and the token exactly as
-/// offered, which the server echoes.
+/// Select the codec for a handshake (WebSocket-Response): the first offered
+/// token whose codec this server supports, skipping any it does not
+/// recognize. Tokens are matched case-sensitively. Returns the codec and the
+/// token exactly as offered, which the server echoes.
 pub(crate) fn negotiate_subprotocol(headers: &HeaderMap) -> Option<(CodecFormat, HeaderValue)> {
     headers
         .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
@@ -725,9 +732,9 @@ pub(crate) fn header_has_token(headers: &HeaderMap, name: &HeaderName, token: &s
     })
 }
 
-/// Parse the `connect-timeout-ms` query parameter (§11). Absent is `Ok(None)`;
-/// anything but one to ten decimal digits, or a repeated parameter, is
-/// `invalid_argument`. Zero is valid; the caller fails it as
+/// Parse the `connect-timeout-ms` query parameter (Deadlines and Keepalive).
+/// Absent is `Ok(None)`; anything but one to ten decimal digits, or a repeated
+/// parameter, is `invalid_argument`. Zero is valid; the caller fails it as
 /// `deadline_exceeded` without dispatching.
 pub(crate) fn parse_timeout_param(query: Option<&str>) -> Result<Option<Duration>, ConnectError> {
     let mut found = None;
@@ -758,8 +765,8 @@ pub(crate) fn parse_timeout_param(query: Option<&str>) -> Result<Option<Duration
     Ok(found)
 }
 
-/// Whether an `Origin` names the same host and port as `Host` (§4.4). The
-/// scheme is ignored and default ports are not removed.
+/// Whether an `Origin` names the same host and port as `Host` (Origin
+/// Validation). The scheme is ignored and default ports are not removed.
 pub(crate) fn is_same_host(origin: &str, host: &str) -> bool {
     let Some((_, authority)) = origin.split_once("://") else {
         return false;
@@ -845,7 +852,7 @@ mod tests {
             assert_eq!(err.fault, Fault::Protocol);
         }
         assert!(classify(text("C"), CodecFormat::Json).is_ok());
-        // An empty body is the codec's to reject (§6.1).
+        // An empty body is the codec's to reject (WebSocket-Message).
         assert!(classify(text("B"), CodecFormat::Json).is_ok());
     }
 

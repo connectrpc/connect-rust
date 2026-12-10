@@ -669,7 +669,7 @@ impl ConnectionConfig {
     /// Advertise HTTP/2 extended CONNECT (RFC 8441, default: enabled), which
     /// lets clients open WebSockets over HTTP/2.
     ///
-    /// Connect over WebSocket refuses HTTP/2 WebSockets, and a browser that
+    /// WebSocket streaming refuses HTTP/2 WebSockets, and a browser that
     /// sees the setting on an HTTP/2 connection uses it instead of falling
     /// back to HTTP/1.1. [`Server`] turns it off for a service built with
     /// `ConnectRpcService::with_websocket`, and ignores `true` here for such
@@ -1316,7 +1316,7 @@ impl Server {
         self
     }
 
-    /// Accept Connect over WebSocket on the client- and bidi-streaming
+    /// Accept WebSocket streaming on the client- and bidi-streaming
     /// procedures.
     ///
     /// Delegates to [`ConnectRpcService::with_websocket`]. The server's
@@ -1980,7 +1980,7 @@ impl BoundServer {
 }
 
 /// The connection settings for serving `service`: a service that speaks
-/// Connect over WebSocket must not invite browsers to use HTTP/2 WebSockets,
+/// WebSocket streaming must not invite browsers to use HTTP/2 WebSockets,
 /// which it refuses.
 #[cfg(feature = "websocket")]
 fn connection_for<D: Dispatcher>(
@@ -2011,7 +2011,7 @@ fn note_http1_refused(accept: &AcceptConfig) {
     if accept.tls.as_deref().is_some_and(refuses_http1) {
         tracing::info!(
             "the TLS configuration's ALPN list leaves out http/1.1, so no client \
-             can open a Connect-over-WebSocket RPC"
+             can open a WebSocket streaming RPC"
         );
     }
 }
@@ -4208,7 +4208,7 @@ mod tests {
         serve.abort();
     }
 
-    /// A service that speaks Connect over WebSocket refuses HTTP/2
+    /// A service that accepts WebSocket streaming refuses HTTP/2
     /// WebSockets, so the server must not invite browsers to use them.
     #[cfg(feature = "websocket")]
     #[tokio::test]

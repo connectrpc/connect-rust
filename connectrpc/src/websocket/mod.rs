@@ -1,18 +1,20 @@
-//! Connect over WebSocket.
+//! WebSocket streaming.
 //!
 //! This module serves the Connect protocol over a WebSocket connection
 //! (RFC 6455), one RPC per connection. It exists for client- and
 //! bidi-streaming from browsers, whose `fetch` cannot stream a request
 //! body. Only the server side is provided; there is no WebSocket client
-//! transport.
+//! transport. The protocol is specified under
+//! [WebSocket Streaming RPCs](https://connectrpc.com/docs/protocol#websocket-streaming)
+//! in the Connect protocol; comments in this module name its sections.
 //!
 //! # Server
 //!
 //! Pass a [`WebSocketConfig`] to
 //! [`ConnectRpcService::with_websocket`](crate::ConnectRpcService::with_websocket)
 //! (or `Server::with_websocket`), and the service's client- and
-//! bidi-streaming procedures accept Connect over WebSocket at the same path
-//! as Connect over HTTP, told apart by the upgrade headers. A WebSocket RPC
+//! bidi-streaming procedures accept WebSocket streaming at the same path as
+//! Connect over HTTP, told apart by the upgrade headers. A WebSocket RPC
 //! to a unary or server-streaming procedure fails with `unimplemented`
 //! without calling the handler; call those over HTTP.
 //!
@@ -33,8 +35,8 @@
 //! two apart with the [`WebSocketRpc`] request extension.
 //!
 //! A WebSocket handshake cannot carry a request body, and a browser cannot
-//! set headers on it, so the client sends its request headers in an opening
-//! metadata message. The server reads that message before the RPC is
+//! set headers on it, so the client sends its request headers in its first
+//! message, the `M` message. The server reads that message before the RPC is
 //! dispatched. The RPC's headers are the handshake's, less the connection
 //! headers (`Connection`, `Upgrade`, `Sec-WebSocket-*`, `Connect-*`), plus
 //! that message's. The server accepts a name in that message only if it is
@@ -49,7 +51,7 @@
 //! With the built-in `Server`, graceful shutdown ends every
 //! open WebSocket RPC with `unavailable` and waits for the sessions to close.
 //! The server also stops advertising HTTP/2 WebSockets (RFC 8441), which
-//! this binding refuses, so that browsers on a TLS connection fall back to
+//! the protocol refuses, so that browsers on a TLS connection fall back to
 //! HTTP/1.1; when serving through `connectrpc::axum::serve` or
 //! `serve_connection`, turn it off with
 //! `ConnectionConfig::with_http2_extended_connect`.
@@ -81,7 +83,7 @@
 //! # What is not supported
 //!
 //! - `permessage-deflate`: no compression is negotiated in either
-//!   direction, and no message-level compression exists in this binding.
+//!   direction, and the protocol has no message-level compression.
 //! - WebSocket over HTTP/2 (RFC 8441 extended CONNECT) is refused; the
 //!   handshake must be HTTP/1.1.
 //! - Unary and server-streaming procedures: their RPCs fail with
@@ -134,10 +136,10 @@ pub const DEFAULT_OPENING_TIMEOUT: Duration = Duration::from_secs(30);
 
 type OriginCheck = Arc<dyn Fn(&http::HeaderMap) -> bool + Send + Sync>;
 
-/// Server-side settings for Connect over WebSocket.
+/// Server-side settings for WebSocket streaming.
 ///
 /// The defaults are the safe ones: same-host origins only, an empty header
-/// allow list, 30 seconds for the client's opening message, and a Ping every
+/// allow list, 30 seconds for the client's `M` message, and a Ping every
 /// 30 seconds. An RPC's deadline is the client's timeout as moderated by the
 /// service's [`DeadlinePolicy`](crate::DeadlinePolicy), as over HTTP.
 #[derive(Clone)]
@@ -248,7 +250,7 @@ impl WebSocketConfig {
         self
     }
 
-    /// Accept these header names in a client's opening metadata message.
+    /// Accept these header names in a client's `M` message.
     /// The list does not affect the headers of the handshake request.
     ///
     /// The list is empty by default, and a name in the message that is not
@@ -300,7 +302,7 @@ impl WebSocketConfig {
         self
     }
 
-    /// How long the server waits for the client's opening metadata message
+    /// How long the server waits for the client's `M` message, its first,
     /// before ending the RPC with `deadline_exceeded`. `None` or zero leaves
     /// only the RPC deadline. Defaults to [`DEFAULT_OPENING_TIMEOUT`].
     ///

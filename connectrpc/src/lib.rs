@@ -169,7 +169,7 @@
 //! | `server` | ✗ | Standalone hyper-based server |
 //! | `server-tls` | ✗ | TLS for the built-in server |
 //! | `tls` | ✗ | Convenience: `server-tls` + `client-tls` |
-//! | `websocket` | ✗ | Serve Connect over WebSocket on client- and bidi-streaming procedures, for a service built with `ConnectRpcService::with_websocket` |
+//! | `websocket` | ✗ | Serve WebSocket streaming on client- and bidi-streaming procedures, for a service built with `ConnectRpcService::with_websocket` |
 //! | `axum` | ✗ | Axum integration (`Router::into_axum_service`); the `connectrpc::axum` module also needs `server`, and `serve_tls` needs `server-tls` |
 
 #![deny(unsafe_code)]
@@ -243,7 +243,7 @@ pub mod server;
 #[cfg_attr(docsrs, doc(cfg(all(feature = "axum", feature = "server"))))]
 pub mod axum;
 
-// Optional: Connect over WebSocket
+// Optional: WebSocket streaming
 #[cfg(feature = "websocket")]
 #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
 pub mod websocket;

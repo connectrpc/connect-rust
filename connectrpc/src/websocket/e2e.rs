@@ -522,8 +522,9 @@ async fn effective_headers_join_handshake_and_metadata() {
     assert_eq!(code, Some(1000));
 }
 
-/// §7.4, §9: a server fails an RPC whose handler set a `connect-` header or
-/// trailer with `internal`, leaves the key out, and closes with 1000.
+/// Response Metadata: a server fails an RPC whose handler set a `connect-`
+/// header or trailer with `internal`, leaves the key out, and closes with
+/// 1000.
 #[tokio::test]
 async fn a_connect_response_key_fails_the_rpc() {
     for (value, kind) in [("connect-header", "header"), ("connect-trailer", "trailer")] {
@@ -566,7 +567,8 @@ async fn an_undecodable_request_is_a_protocol_error() {
             1002,
         )
         .await;
-        // §6.1: an empty JSON payload goes to the codec, which rejects it.
+        // WebSocket-Message: an empty JSON payload goes to the codec, which
+        // rejects it.
         expect_fault_at(
             method,
             "connectrpc.1+json",
@@ -824,7 +826,7 @@ async fn deadline_bounds_the_whole_rpc() {
 }
 
 /// Open `Mirror`, whose handler returns its response stream at once, and
-/// send nothing after the opening `M`: only the session can end the RPC.
+/// send nothing after the `M` message: only the session can end the RPC.
 async fn idle_mirror(policy: DeadlinePolicy, query: &str) -> (Vec<Message>, Option<u16>, Flag) {
     let (addr, mirror_dropped) = serve_with_policy(WebSocketConfig::new(), policy).await;
     let mut ws = raw_connect(
@@ -1145,7 +1147,7 @@ async fn keep_alive_hangs_up_on_a_silent_client() {
     assert!(quiet.is_err(), "a responsive client was disconnected");
     assert!(pings >= 5, "only {pings} pings");
 
-    // One that stops reading after its opening message is hung up on.
+    // One that stops reading after its `M` message is hung up on.
     let mut silent = raw_connect(addr, "/test.v1.EchoService/Hang", "connectrpc.1+json", None)
         .await
         .unwrap();

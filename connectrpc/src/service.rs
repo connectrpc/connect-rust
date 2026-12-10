@@ -1556,7 +1556,7 @@ impl<D: Dispatcher> ConnectRpcService<D> {
         self
     }
 
-    /// Accept Connect over WebSocket on the client- and bidi-streaming
+    /// Accept WebSocket streaming on the client- and bidi-streaming
     /// procedures, in addition to Connect, gRPC and gRPC-Web over HTTP.
     ///
     /// A request carrying `Connection: Upgrade` and `Upgrade: websocket` is
