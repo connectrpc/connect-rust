@@ -661,7 +661,6 @@ dependencies = [
 name = "connectrpc-types"
 version = "0.10.0"
 dependencies = [
- "base64 0.22.1",
  "buffa",
  "buffa-types",
  "connectrpc",
