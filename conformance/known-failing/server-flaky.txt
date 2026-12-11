@@ -1,4 +1,0 @@
-# A zero Connect-Timeout-Ms succeeds when the handler finishes on its first
-# poll.
-Connect Timeout Format Requests/**/zero
-Connect GET Timeout Format Requests/**/zero

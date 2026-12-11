@@ -256,16 +256,13 @@ jobs:
           - name: server
             mode: server
             bin: conformance-server
-            args: >-
-              --known-failing @conformance/known-failing/server.txt
-              --known-flaky @conformance/known-failing/server-flaky.txt
+            args: --known-failing @conformance/known-failing/server.txt
           - name: server-connect
             mode: server
             bin: conformance-server
             args: >-
               --conf conformance/config/connect-only.yaml
               --known-failing @conformance/known-failing/server.txt
-              --known-flaky @conformance/known-failing/server-flaky.txt
           - name: server-websocket
             mode: server
             bin: conformance-server

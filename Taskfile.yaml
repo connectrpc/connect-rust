@@ -293,7 +293,6 @@ tasks:
         echo ""
         RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
           --known-failing "@{{.KNOWN_FAILING}}/server.txt" \
-          --known-flaky "@{{.KNOWN_FAILING}}/server-flaky.txt" \
           -- "{{.SERVER_BIN}}"
 
   conformance:test-connect-only:
@@ -306,7 +305,6 @@ tasks:
         RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
           --conf "{{.ROOT_DIR}}/conformance/config/connect-only.yaml" \
           --known-failing "@{{.KNOWN_FAILING}}/server.txt" \
-          --known-flaky "@{{.KNOWN_FAILING}}/server-flaky.txt" \
           -- "{{.SERVER_BIN}}"
 
   conformance:test-connect-tls:
@@ -319,7 +317,6 @@ tasks:
         RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
           --conf "{{.ROOT_DIR}}/conformance/config/connect-tls.yaml" \
           --known-failing "@{{.KNOWN_FAILING}}/server.txt" \
-          --known-flaky "@{{.KNOWN_FAILING}}/server-flaky.txt" \
           -- "{{.SERVER_BIN}}"
 
   conformance:test-connect-websocket:
@@ -401,7 +398,6 @@ tasks:
         echo ""
         RUST_LOG=debug "{{.CONFORMANCE_BIN}}" --mode server -v \
           --known-failing "@{{.KNOWN_FAILING}}/server.txt" \
-          --known-flaky "@{{.KNOWN_FAILING}}/server-flaky.txt" \
           -- "{{.SERVER_BIN}}"
 
   conformance:clean:

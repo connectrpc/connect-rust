@@ -1,25 +1,3 @@
-# A malformed Connect-Timeout-Ms is ignored instead of refused.
-Connect Timeout Format Requests/**/empty
-Connect Timeout Format Requests/**/leading-plus
-Connect Timeout Format Requests/**/leading-minus
-Connect Timeout Format Requests/**/decimal-point
-Connect Timeout Format Requests/**/exponent
-Connect Timeout Format Requests/**/hex
-Connect Timeout Format Requests/**/digit-separator
-Connect Timeout Format Requests/**/unit-suffix
-Connect Timeout Format Requests/**/eleven-digits
-Connect Timeout Format Requests/**/too-large
-Connect GET Timeout Format Requests/**/empty
-Connect GET Timeout Format Requests/**/leading-plus
-Connect GET Timeout Format Requests/**/leading-minus
-Connect GET Timeout Format Requests/**/decimal-point
-Connect GET Timeout Format Requests/**/exponent
-Connect GET Timeout Format Requests/**/hex
-Connect GET Timeout Format Requests/**/digit-separator
-Connect GET Timeout Format Requests/**/unit-suffix
-Connect GET Timeout Format Requests/**/eleven-digits
-Connect GET Timeout Format Requests/**/too-large
-
 # A JSON request in a charset other than UTF-8 is accepted instead of
 # answered with 415.
 Connect JSON Content-Type Parameter Requests/**/unsupported-charset

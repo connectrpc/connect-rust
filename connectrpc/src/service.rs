@@ -149,6 +149,8 @@ struct RequestMetadata {
     content_type: Option<String>,
     /// The timeout parsed from the protocol's timeout header.
     timeout: Option<Duration>,
+    /// Set when the timeout header is malformed.
+    timeout_error: Option<ConnectError>,
     /// Compression encoding for unary requests (from Content-Encoding header).
     unary_encoding: Option<String>,
     /// Compression encoding for streaming requests (protocol-specific header).
@@ -175,7 +177,10 @@ impl RequestMetadata {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_owned());
 
-        let timeout = timeout_from_headers(&headers, protocol);
+        let (timeout, timeout_error) = match timeout_from_headers(&headers, protocol) {
+            Ok(timeout) => (timeout, None),
+            Err(err) => (None, Some(err)),
+        };
 
         let unary_encoding = headers
             .get(header::CONTENT_ENCODING)
@@ -205,6 +210,7 @@ impl RequestMetadata {
         Self {
             content_type,
             timeout,
+            timeout_error,
             unary_encoding,
             streaming_encoding,
             unary_accept_encoding,
@@ -212,6 +218,19 @@ impl RequestMetadata {
             protocol_version,
             headers,
         }
+    }
+
+    /// The error for a malformed timeout header or a zero effective timeout.
+    /// `timeout_at` polls its future before the clock, so a zero timeout must
+    /// be refused here. Call after the [`DeadlinePolicy`] has moderated it.
+    fn timeout_rejection(&mut self) -> Option<ConnectError> {
+        self.timeout_error.take().or_else(|| {
+            (self.timeout == Some(Duration::ZERO)).then(|| {
+                ConnectError::deadline_exceeded(
+                    "the request's timeout is zero, so its deadline has passed",
+                )
+            })
+        })
     }
 }
 
@@ -226,8 +245,9 @@ fn parse_timeout(s: &str, protocol: Protocol) -> Option<Duration> {
         Protocol::Connect => {
             // Connect spec: "positive integer as ASCII string of at most 10
             // digits" (max 9_999_999_999 ms ≈ 115 days). Enforcing this bound
-            // also guarantees `Instant::now() + d` cannot overflow.
-            if s.is_empty() || s.len() > 10 {
+            // also guarantees `Instant::now() + d` cannot overflow. `u64::from_str`
+            // would accept a leading `+`.
+            if s.is_empty() || s.len() > 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             let ms = s.parse::<u64>().ok()?;
@@ -323,13 +343,33 @@ fn absolute_deadline(timeout: Option<Duration>) -> Option<std::time::Instant> {
     timeout.and_then(|t| std::time::Instant::now().checked_add(t))
 }
 
-/// The client-requested timeout from the protocol's timeout header, if
-/// present and well-formed.
-fn timeout_from_headers(headers: &http::HeaderMap, protocol: Protocol) -> Option<Duration> {
-    headers
-        .get(protocol.timeout_header())
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| parse_timeout(s, protocol))
+/// The client-requested timeout from the protocol's timeout header.
+///
+/// Absent is `Ok(None)` and malformed is `invalid_argument`, as in
+/// connect-go, where an empty `grpc-timeout` also counts as absent.
+fn timeout_from_headers(
+    headers: &http::HeaderMap,
+    protocol: Protocol,
+) -> Result<Option<Duration>, ConnectError> {
+    let name = protocol.timeout_header();
+    let Some(value) = headers.get(name) else {
+        return Ok(None);
+    };
+    let expected = match protocol {
+        Protocol::Connect => "1 to 10 decimal digits",
+        Protocol::Grpc | Protocol::GrpcWeb => {
+            if value.is_empty() {
+                return Ok(None);
+            }
+            "1 to 8 decimal digits and a unit (H, M, S, m, u or n)"
+        }
+    };
+    match value.to_str().ok().and_then(|s| parse_timeout(s, protocol)) {
+        Some(timeout) => Ok(Some(timeout)),
+        None => Err(ConnectError::invalid_argument(format!(
+            "invalid {name} value {value:?}: want {expected}"
+        ))),
+    }
 }
 
 /// The request deadline for paths that never build a [`RequestMetadata`]
@@ -341,7 +381,8 @@ fn deadline_from_headers(
     path: &str,
     deadline_policy: &DeadlinePolicy,
 ) -> Option<std::time::Instant> {
-    let timeout = timeout_from_headers(headers, protocol);
+    // The request already fails, so a malformed timeout is ignored.
+    let timeout = timeout_from_headers(headers, protocol).ok().flatten();
     absolute_deadline(deadline_policy.moderate(timeout, path))
 }
 
@@ -2112,6 +2153,11 @@ where
     })?;
     let is_idempotent = desc.idempotent;
 
+    // A malformed or already-expired timeout fails the RPC before dispatch.
+    if let Some(err) = metadata.timeout_rejection() {
+        return Err(err);
+    }
+
     // Handle GET vs POST requests
     let (body, codec_format) = if method == Method::GET {
         // GET requests are only allowed for idempotent methods
@@ -2374,6 +2420,12 @@ where
         return grpc_unary_error(&err);
     }
 
+    // A malformed or already-expired timeout fails the RPC before dispatch.
+    if let Some(err) = metadata.timeout_rejection() {
+        discard_request_body(body);
+        return grpc_unary_error(&err);
+    }
+
     // Validate request compression
     if let Some(ref encoding) = metadata.streaming_encoding
         && encoding != "identity"
@@ -2599,6 +2651,12 @@ where
             collect_body_limited(body, limits.max_request_body_size),
         )
         .await;
+        return streaming_error_response(&err, protocol, codec_format);
+    }
+
+    // A malformed or already-expired timeout fails the RPC before dispatch.
+    if let Some(err) = metadata.timeout_rejection() {
+        discard_request_body(body);
         return streaming_error_response(&err, protocol, codec_format);
     }
 
@@ -3154,6 +3212,18 @@ where
     }
 }
 
+/// Discard an unread request body in the background (see
+/// [`request_body_drain`]), without waiting for the client to finish it.
+fn discard_request_body<B>(body: B)
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: std::fmt::Display + Send,
+{
+    if let Some(drain) = request_body_drain(Box::pin(body), 0, false) {
+        crate::spawn_detached(drain);
+    }
+}
+
 /// The drain of what a request stream left of its body: a future that reads
 /// and discards the rest of the body, then drops it. The drain stops when the
 /// body ends or fails, when more than [`MAX_DRAIN_BYTES`] have been discarded
@@ -3652,6 +3722,7 @@ pub mod axum_integration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ErrorCode;
     use futures::FutureExt as _;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -4373,6 +4444,236 @@ mod tests {
             parse_timeout("500m", Protocol::GrpcWeb),
             Some(Duration::from_millis(500))
         );
+    }
+
+    // ========================================================================
+    // Timeout header validation
+    // ========================================================================
+
+    #[test]
+    fn test_parse_timeout_connect_requires_only_digits() {
+        for bad in [
+            "+5000",
+            "-5000",
+            "5000.0",
+            "5e3",
+            "0x1388",
+            "5_000",
+            "5000m",
+            " 5000",
+            "00000005000",
+            "10000000000",
+        ] {
+            assert_eq!(parse_timeout(bad, Protocol::Connect), None, "{bad:?}");
+        }
+        // Leading zeros count toward the ten digits.
+        assert_eq!(
+            parse_timeout("0000005000", Protocol::Connect),
+            Some(Duration::from_millis(5000))
+        );
+    }
+
+    #[test]
+    fn timeout_from_headers_rejects_a_malformed_connect_timeout() {
+        let headers = |name: &'static str, value: &'static str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(name, http::HeaderValue::from_static(value));
+            headers
+        };
+        assert_eq!(
+            timeout_from_headers(&http::HeaderMap::new(), Protocol::Connect).unwrap(),
+            None
+        );
+        assert_eq!(
+            timeout_from_headers(&headers("connect-timeout-ms", "250"), Protocol::Connect).unwrap(),
+            Some(Duration::from_millis(250))
+        );
+        // Present but empty is not the same as absent.
+        for bad in ["", "5e3", "+1"] {
+            let err = timeout_from_headers(&headers("connect-timeout-ms", bad), Protocol::Connect)
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{bad:?}");
+        }
+        for bad in ["soon", "5", "m", "5x", "123456789S", "-5S"] {
+            for protocol in [Protocol::Grpc, Protocol::GrpcWeb] {
+                let err =
+                    timeout_from_headers(&headers("grpc-timeout", bad), protocol).unwrap_err();
+                assert_eq!(err.code, ErrorCode::InvalidArgument, "{bad:?}");
+            }
+        }
+        // An empty grpc-timeout is the same as none, as in connect-go.
+        assert_eq!(
+            timeout_from_headers(&headers("grpc-timeout", ""), Protocol::Grpc).unwrap(),
+            None
+        );
+        assert_eq!(
+            timeout_from_headers(&headers("grpc-timeout", "5S"), Protocol::Grpc).unwrap(),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    /// Send a bodyless request to a unary `svc/Method`. Returns the outcome
+    /// and whether the handler ran.
+    async fn send_to_flagged_handler(
+        request: http::request::Builder,
+        policy: &DeadlinePolicy,
+    ) -> (Result<Response<ConnectRpcBody>, ConnectError>, bool) {
+        let ran = Arc::new(AtomicBool::new(false));
+        let handler_ran = Arc::clone(&ran);
+        let router = Router::new().route_idempotent(
+            "svc",
+            "Method",
+            crate::handler_fn(move |_ctx: RequestContext, _req: buffa_types::Empty| {
+                handler_ran.store(true, Ordering::SeqCst);
+                async move { crate::Response::ok(buffa_types::Empty::default()) }
+            }),
+        );
+        let result = handle_request(
+            Arc::new(router),
+            request.body(Full::new(Bytes::new())).unwrap(),
+            Limits::default(),
+            Arc::new(CompressionRegistry::new()),
+            &CompressionPolicy::default(),
+            policy,
+            &[],
+        )
+        .await;
+        (result, ran.load(Ordering::SeqCst))
+    }
+
+    fn post_with(
+        content_type: &str,
+        timeout_header: &str,
+        timeout: &str,
+    ) -> http::request::Builder {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/svc/Method")
+            .header(header::CONTENT_TYPE, content_type)
+            .header(timeout_header, timeout)
+    }
+
+    #[tokio::test]
+    async fn connect_unary_refuses_a_malformed_or_zero_timeout() {
+        let policy = DeadlinePolicy::new();
+        let get = |timeout: &str| {
+            Request::builder()
+                .method(Method::GET)
+                .uri("/svc/Method?message=&encoding=proto&base64=1&connect=v1")
+                .header("connect-timeout-ms", timeout)
+        };
+        let post = |timeout: &str| post_with("application/proto", "connect-timeout-ms", timeout);
+
+        for (timeout, code) in [
+            ("", ErrorCode::InvalidArgument),
+            ("+5000", ErrorCode::InvalidArgument),
+            ("5000m", ErrorCode::InvalidArgument),
+            ("10000000000", ErrorCode::InvalidArgument),
+            ("0", ErrorCode::DeadlineExceeded),
+        ] {
+            for request in [post(timeout), get(timeout)] {
+                let (result, ran) = send_to_flagged_handler(request, &policy).await;
+                let err = result.err().expect("the timeout must fail the RPC");
+                assert_eq!(err.code, code, "{timeout:?}");
+                assert!(!ran, "{timeout:?} must not reach the handler");
+            }
+        }
+
+        for request in [post("0000005000"), get("9999999999")] {
+            let (result, ran) = send_to_flagged_handler(request, &policy).await;
+            assert_eq!(result.unwrap().status(), StatusCode::OK);
+            assert!(ran);
+        }
+    }
+
+    /// The zero check runs on the moderated timeout.
+    #[tokio::test]
+    async fn a_deadline_policy_floor_lifts_a_zero_timeout() {
+        let policy = DeadlinePolicy::new().with_min(Duration::from_secs(5));
+        let request = post_with("application/proto", "connect-timeout-ms", "0");
+        let (result, ran) = send_to_flagged_handler(request, &policy).await;
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+        assert!(ran);
+    }
+
+    #[tokio::test]
+    async fn connect_streaming_refuses_a_malformed_or_zero_timeout() {
+        for (timeout, code) in [
+            ("5e3", "invalid_argument"),
+            ("", "invalid_argument"),
+            ("0", "deadline_exceeded"),
+        ] {
+            let request = post_with("application/connect+proto", "connect-timeout-ms", timeout);
+            let (result, ran) = send_to_flagged_handler(request, &DeadlinePolicy::new()).await;
+            let response = result.expect("a streaming error is an end-of-stream message");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_bytes(response.into_body()).await;
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains(&format!("\"code\":\"{code}\"")),
+                "{timeout:?}: {body}"
+            );
+            assert!(!ran, "{timeout:?} must not reach the handler");
+        }
+    }
+
+    /// The refusal does not wait for a streaming client's request body.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_timeout_does_not_wait_for_the_request_body() {
+        for (content_type, header, timeout) in [
+            ("application/connect+proto", "connect-timeout-ms", "soon"),
+            ("application/connect+proto", "connect-timeout-ms", "0"),
+            ("application/grpc", "grpc-timeout", "0S"),
+            ("application/grpc", "grpc-timeout", "soon"),
+        ] {
+            let body = http_body_util::StreamBody::new(futures::stream::pending::<
+                Result<Frame<Bytes>, std::io::Error>,
+            >());
+            let request = post_with(content_type, header, timeout).body(body).unwrap();
+            let response = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_request(
+                    Arc::new(Router::new()),
+                    request,
+                    Limits::default(),
+                    Arc::new(CompressionRegistry::new()),
+                    &CompressionPolicy::default(),
+                    &DeadlinePolicy::new(),
+                    &[],
+                ),
+            )
+            .await;
+            assert!(response.is_ok(), "{content_type} {timeout:?} waited");
+        }
+    }
+
+    #[tokio::test]
+    async fn grpc_refuses_a_malformed_or_zero_timeout() {
+        // An accepted timeout gets 12 (unimplemented): the body is empty.
+        for (content_type, timeout, status) in [
+            ("application/grpc", "0m", "4"),
+            ("application/grpc", "soon", "3"),
+            ("application/grpc-web", "5x", "3"),
+            ("application/grpc", "", "12"),
+            ("application/grpc", "5S", "12"),
+        ] {
+            let request = post_with(content_type, "grpc-timeout", timeout);
+            let (result, ran) = send_to_flagged_handler(request, &DeadlinePolicy::new()).await;
+            let response = result.expect("a gRPC error is a trailers-only response");
+            let (parts, body) = response.into_parts();
+            let found = match parts.headers.get("grpc-status") {
+                Some(value) => value.to_str().unwrap().to_owned(),
+                // gRPC-Web carries the status in the trailer frame.
+                None => {
+                    let body = body_bytes(body).await;
+                    let body = String::from_utf8_lossy(&body);
+                    let (_, rest) = body.split_once("grpc-status: ").expect("a grpc-status");
+                    rest.split("\r\n").next().unwrap().to_owned()
+                }
+            };
+            assert_eq!(found, status, "{content_type} {timeout:?}");
+            assert!(!ran);
+        }
     }
 
     // ========================================================================
