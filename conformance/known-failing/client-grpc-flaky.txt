@@ -1,3 +1,0 @@
-# A reset from the server at the deadline can arrive before the client's
-# own timer, and is then reported as unavailable.
-Timeouts/**/(grpc server impl)/bidi-stream/half-duplex

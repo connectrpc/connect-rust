@@ -282,7 +282,6 @@ jobs:
             args: >-
               --conf conformance/config/client-grpc-only.yaml
               --known-failing @conformance/known-failing/client-grpc.txt
-              --known-flaky @conformance/known-failing/client-grpc-flaky.txt
           - name: client-grpc-web
             mode: client
             bin: conformance-client
