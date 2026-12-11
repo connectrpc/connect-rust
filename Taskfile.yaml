@@ -367,7 +367,6 @@ tasks:
         echo ""
         RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode client \
           --conf "{{.ROOT_DIR}}/conformance/config/client-grpc-web-only.yaml" \
-          --known-failing "@{{.KNOWN_FAILING}}/client-grpc-web.txt" \
           -- "{{.CLIENT_BIN}}"
 
   conformance:test-grpc-only:

@@ -1,0 +1,12 @@
+kind: Fixed
+body: |-
+    **Client streams report the metadata of a gRPC Trailers-Only response.**
+    When a server ends a stream without sending a message, the status and the
+    trailing metadata arrive in the response headers and no trailers follow.
+    `ServerStream::trailers()`, `BidiStream::trailers()` and
+    `BidiRecvHalf::trailers()` were `None` for such a reply; they now return
+    that header block, which is the same map as `headers()` and so includes
+    `content-type` and `grpc-status`. `BidiStream::headers()` and
+    `BidiRecvHalf::headers()` were also `None` when the reply was an error;
+    they now return the headers the error carries.
+time: 2026-12-10T19:03:00.000000000+00:00
