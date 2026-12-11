@@ -1,0 +1,7 @@
+kind: Fixed
+body: |-
+    **A gRPC or gRPC-Web response stream that ends inside a message is an
+    error even when its status is OK.** A body that stopped partway through an
+    envelope, followed by `grpc-status: 0`, used to end the stream cleanly
+    after the complete messages. It now ends with `internal`.
+time: 2026-12-10T19:02:00.000000000+00:00
