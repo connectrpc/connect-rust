@@ -1,0 +1,14 @@
+kind: Fixed
+body: |-
+    **The server refuses a malformed or zero timeout.** A `Connect-Timeout-Ms`
+    that is not 1 to 10 decimal digits (`5e3`, `5000m`, an empty header,
+    eleven digits), or a `grpc-timeout` that is not 1 to 8 digits and a unit,
+    was ignored, so the RPC ran without the client's deadline. It now fails
+    with `invalid_argument`, as in connect-go; an empty `grpc-timeout` still
+    counts as none. `+5000` was read as 5000 ms and is refused too. A zero
+    timeout now fails with `deadline_exceeded` before the handler is called:
+    it used to reach the handler, which could still succeed if it finished
+    immediately. The zero check runs after the `DeadlinePolicy`, so
+    `DeadlinePolicy::with_min` lifts a zero timeout for servers that must
+    tolerate clients sending one.
+time: 2026-12-10T19:00:00.000000000+00:00
