@@ -17,6 +17,7 @@ with the [README quick start](../README.md#quick-start) and the
 - [Tower middleware](#tower-middleware)
 - [Interceptors](#interceptors)
 - [Hosting](#hosting)
+- [WebSocket streaming](#websocket-streaming)
 - [Health checking](#health-checking)
 - [Server reflection](#server-reflection)
 - [Production hardening](#production-hardening)
@@ -44,14 +45,14 @@ complete dependency block for a typical (JSON-capable) service:
 
 ```toml
 [dependencies]
-connectrpc = "0.9"
+connectrpc = "0.10"
 buffa = { version = "0.9", features = ["json"] }
 buffa-types = { version = "0.9", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [build-dependencies]
-connectrpc-build = "0.9"
+connectrpc-build = "0.10"
 ```
 
 The `buffa`/`serde` entries come from buffa's generated message types.
@@ -80,21 +81,22 @@ The runtime is feature-gated so you only pay for what you use:
 | `server-tls` | no | TLS for the built-in server |
 | `tls` | no | Convenience alias for both `server-tls` + `client-tls` |
 | `axum` | no | Axum integration (`Router::into_axum_service`, `Router::into_axum_router`) |
+| `websocket` | no | Serve WebSocket streaming on client- and bidi-streaming procedures of a service built `with_websocket` — see [WebSocket streaming](#websocket-streaming) |
 
 Common combinations:
 
 ```toml
 # Just the server, behind axum
-connectrpc = { version = "0.9", features = ["axum"] }
+connectrpc = { version = "0.10", features = ["axum"] }
 
 # Server + client, both with TLS
-connectrpc = { version = "0.9", features = ["axum", "client", "tls"] }
+connectrpc = { version = "0.10", features = ["axum", "client", "tls"] }
 
 # Built-in server (no axum)
-connectrpc = { version = "0.9", features = ["server"] }
+connectrpc = { version = "0.10", features = ["server"] }
 
 # Minimal (wasm-friendly: no networking, no native compression)
-connectrpc = { version = "0.9", default-features = false }
+connectrpc = { version = "0.10", default-features = false }
 ```
 
 ### Proto-only (no-JSON) builds
@@ -120,7 +122,7 @@ It takes two coordinated settings:
    # `default-features = false` is the only way to drop `json`, so it also drops
    # the default compression features (`gzip`/`zstd`) — re-list the ones you
    # still want.
-   connectrpc = { version = "0.9", default-features = false, features = ["server", "gzip", "zstd"] }
+   connectrpc = { version = "0.10", default-features = false, features = ["server", "gzip", "zstd"] }
    ```
 
 With `json` off, the `Message + serde` requirement is replaced by the
@@ -161,7 +163,7 @@ unused serde impls, turn it off the same way, and re-list `views` if generated
 code has these types as fields:
 
 ```toml
-connectrpc-types = { version = "0.9", default-features = false, features = ["views"] }
+connectrpc-types = { version = "0.10", default-features = false, features = ["views"] }
 ```
 
 Such code comes from `protoc-gen-buffa`, so remove its serde impls by leaving
@@ -193,7 +195,7 @@ Generate code with `connectrpc-build` in `build.rs`:
 
 ```toml
 [build-dependencies]
-connectrpc-build = "0.9"
+connectrpc-build = "0.10"
 ```
 
 ```rust
@@ -1747,6 +1749,37 @@ mtls-identity example
 demonstrates `serve_tls` end-to-end with cert-SAN identity parsed once
 per connection and an ACL keyed on it.
 
+## WebSocket streaming
+
+The `websocket` feature adds support for serving the Connect protocol over a WebSocket connection, one RPC per connection. It gives browsers client streaming and full-duplex bidi streaming, which `fetch` cannot do. It is server-only: connectrpc has no WebSocket client transport.
+
+WebSocket is off until you turn it on: pass a `WebSocketConfig` to `with_websocket` on the built-in `Server`, or on a `ConnectRpcService` you host yourself. The client- and bidi-streaming procedures then answer both Connect over HTTP and WebSocket streaming at the same path; the upgrade headers tell them apart. Unary and server-streaming procedures are HTTP only: a WebSocket RPC to one fails with `unimplemented`, without calling the handler.
+
+```rust,ignore
+use connectrpc::websocket::WebSocketConfig;
+
+let service = ConnectRpcService::new(router).with_websocket(
+    // The request headers that clients may send. None by default.
+    WebSocketConfig::new().with_allowed_headers(["authorization"]),
+);
+// or: Server::new(router).with_websocket(...)
+```
+
+The handshake is an HTTP/1.1 upgrade, so the host must support hyper upgrades on HTTP/1.1 connections. The built-in `Server`, `server::serve_connection` and `axum::serve` all do. In your own accept loop, serve connections with hyper-util's `serve_connection_with_upgrades`, or `.with_upgrades()` on hyper's HTTP/1 connection; without it the handshake fails with a `500`. An h2c-only listener cannot accept a handshake. WebSocket over HTTP/2 (RFC 8441) is refused, so the built-in `Server` stops advertising it for a service built `with_websocket`, and browsers on a TLS connection fall back to HTTP/1.1. With `connectrpc::axum::serve` or your own accept loop, do the same with `ConnectionConfig::with_http2_extended_connect(false)`.
+
+An RPC over WebSocket runs through the same interceptors, `Limits` and `DeadlinePolicy` as one over HTTP.
+
+Things that differ from HTTP:
+
+- **Request headers arrive in the first message.** A browser cannot set headers on a WebSocket handshake, so the client sends its request metadata in its first message, the `M` message, which the server reads before dispatching. The RPC sees the handshake's headers, less `Connection`, `Upgrade`, `Sec-WebSocket-*` and `Connect-*`, plus that message's. The server accepts a name in that message only if it is on the allow list set with `WebSocketConfig::with_allowed_headers`, which is empty by default; any other name fails the RPC with `internal`. A listed name in that message replaces the handshake header of the same name. Any client can set a listed name, so do not list a header that your infrastructure sets to convey identity. HTTP middleware runs once, on the handshake, and never sees that message — authenticate RPCs in an interceptor or the handler, not in middleware. Clients may never set reserved names (`Cookie`, `Host`, `Sec-*`, ...), listed or not.
+- **A request message that does not decode ends the RPC.** In a client-streaming or bidi handler, an `Err` from the request stream for a message that failed to decode is final: whatever the handler then returns, the client gets `invalid_argument` and the handler is dropped. Stubs generated by 0.9.0 or earlier do not enforce this; regenerate them.
+- **Handlers can't send `Connect-*` metadata.** A handler that sets a response header or trailer whose name begins with `Connect-` fails the RPC with `internal`; the name is left out of what the client receives.
+- **Origins are checked.** A browser attaches cookies to the handshake and does no CORS preflight, so by default only same-host origins (the `Origin` host and port against the `Host` header) are accepted, with `403` otherwise. Behind a proxy that rewrites `Host`, list the public origin with `with_allowed_origins`.
+- **Deadlines.** The client's `connect-timeout-ms` travels as a query parameter, and the service's `DeadlinePolicy` moderates it as it does over HTTP. The deadline runs from the handshake and ends the whole RPC, streams included, whatever `with_enforce_on_streams` says. Without a policy, an RPC whose client set no timeout has no deadline, so set `DeadlinePolicy::with_default_timeout` and `with_max` to bound long-lived streams. The server gives the client 30 seconds to send its `M` message, so a client that upgrades and goes quiet cannot hold a connection.
+- **Graceful shutdown.** The built-in `Server` ends open WebSocket RPCs with `unavailable` when it shuts down, and waits for them to close.
+- **Keep-alive.** The server pings every 30 seconds (`with_keep_alive`) and closes a connection that goes silent.
+- **No compression.** `permessage-deflate` is not negotiated and there is no message-level compression.
+
 ## Health checking
 
 The `connectrpc-health` crate implements the standard
@@ -1760,8 +1793,8 @@ route for `httpGet:` probes; add the gRPC service for `grpc:` probes.
 
 ```toml
 [dependencies]
-connectrpc = { version = "0.9", features = ["server"] }
-connectrpc-health = "0.9"
+connectrpc = { version = "0.10", features = ["server"] }
+connectrpc-health = "0.10"
 ```
 
 ```rust,no_run
@@ -1832,8 +1865,8 @@ Server-only deployments turn it off:
 
 ```toml
 [dependencies]
-connectrpc = { version = "0.9", features = ["server"] }
-connectrpc-health = { version = "0.9", default-features = false }
+connectrpc = { version = "0.10", features = ["server"] }
+connectrpc-health = { version = "0.10", default-features = false }
 ```
 
 That drops `connectrpc/client` (the HTTP/2 transport stack) from the
@@ -1861,8 +1894,8 @@ gRPC, gRPC-Web, and the Connect protocol alike.
 
 ```toml
 [dependencies]
-connectrpc = { version = "0.9", features = ["server"] }
-connectrpc-reflection = "0.9"
+connectrpc = { version = "0.10", features = ["server"] }
+connectrpc-reflection = "0.10"
 ```
 
 Emit a descriptor set from your build script (see
@@ -2257,7 +2290,7 @@ ready-made in the `connectrpc-types` crate, so peers in other languages
 recognise them:
 
 ```toml
-connectrpc-types = "0.9"
+connectrpc-types = "0.10"
 ```
 
 ```rust
