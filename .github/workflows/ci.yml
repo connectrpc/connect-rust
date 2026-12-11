@@ -286,9 +286,7 @@ jobs:
           - name: client-grpc-web
             mode: client
             bin: conformance-client
-            args: >-
-              --conf conformance/config/client-grpc-web-only.yaml
-              --known-failing @conformance/known-failing/client-grpc-web.txt
+            args: --conf conformance/config/client-grpc-web-only.yaml
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
