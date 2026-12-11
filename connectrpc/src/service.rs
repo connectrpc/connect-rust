@@ -5251,6 +5251,51 @@ mod tests {
         );
     }
 
+    /// Connect JSON in a non-UTF-8 charset is a 415, unary or streaming.
+    #[cfg(feature = "json")]
+    #[tokio::test]
+    async fn unsupported_json_charset_returns_415() {
+        let send = |content_type: &'static str| async move {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/svc/Method")
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            handle_request(
+                Arc::new(Router::new()),
+                request,
+                Limits::default(),
+                Arc::new(CompressionRegistry::new()),
+                &CompressionPolicy::default(),
+                &DeadlinePolicy::new(),
+                &[],
+            )
+            .await
+        };
+        for content_type in [
+            "application/json; charset=iso-8859-1",
+            "application/connect+json; foo=bar; charset=iso-8859-1",
+        ] {
+            let response = send(content_type)
+                .await
+                .expect("415 is returned as an Ok response");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{content_type}"
+            );
+            assert!(response.headers().contains_key("accept-post"));
+        }
+
+        // UTF-8 is accepted; the request then fails on the unknown method.
+        let err = send("application/json; charset=\"UTF-8\"")
+            .await
+            .err()
+            .expect("the method does not exist");
+        assert_eq!(err.code, crate::ErrorCode::Unimplemented);
+    }
+
     // Mirrors connect-go: an unsupported HTTP verb on a known procedure returns
     // 405 with an `Allow` header (POST, plus GET for idempotent unary methods);
     // an unknown path returns 404. Also covers the bug where a bodyless

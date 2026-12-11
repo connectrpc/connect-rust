@@ -171,6 +171,7 @@ impl<S, Req> ClientRequestStream<Req> for S where S: Stream<Item = Req> + Send +
 use crate::codec::CodecFormat;
 use crate::codec::content_type;
 use crate::codec::encode_json;
+use crate::codec::has_unsupported_charset;
 use crate::codec::header as connect_header;
 use crate::compression::CompressionPolicy;
 use crate::compression::CompressionRegistry;
@@ -2880,7 +2881,7 @@ where
 /// ignored, and the match is exact and case-sensitive after they are
 /// stripped (as in connect-go and the gRPC validator), so
 /// `application/protobuf` is `unknown` rather than a prefix match for
-/// `application/proto`.
+/// `application/proto`. A JSON reply in a non-UTF-8 `charset` is `internal`.
 ///
 /// A missing header is accepted, the same policy as the gRPC validator and
 /// the unary Connect path. connect-go rejects an absent header as `unknown`,
@@ -2907,7 +2908,9 @@ fn validate_connect_response_content_type(
         .map_or(ct, |(media_type, _params)| media_type)
         .trim();
     let expected = Protocol::Connect.response_content_type(codec_format, is_streaming);
-    if ct_normalized == expected {
+    // Protobuf JSON is always UTF-8.
+    let charset_supported = codec_format != CodecFormat::Json || !has_unsupported_charset(ct);
+    if ct_normalized == expected && charset_supported {
         return Ok(());
     }
 
@@ -5563,6 +5566,56 @@ mod tests {
                 panic!("{protocol} content-type {content_type:?} must stay accepted: {err}")
             });
         }
+    }
+
+    /// A JSON reply must be UTF-8; a proto reply ignores the charset.
+    #[test]
+    fn connect_json_response_charset_must_be_utf8() {
+        let classify = |content_type: &str, codec_format, is_streaming| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_str(content_type).unwrap(),
+            );
+            validate_connect_response_content_type(&headers, codec_format, is_streaming)
+                .map_err(|err| err.code)
+        };
+
+        for (content_type, is_streaming) in [
+            ("application/json; charset=UTF-8", false),
+            ("application/json; charset=\"utf-8\"", false),
+            ("application/json; foo=bar; charset=utf-8", false),
+            ("application/connect+json; charset=utf-8; foo=bar", true),
+        ] {
+            assert_eq!(
+                classify(content_type, CodecFormat::Json, is_streaming),
+                Ok(()),
+                "{content_type}"
+            );
+        }
+        for (content_type, is_streaming) in [
+            ("application/json; charset=iso-8859-1", false),
+            ("application/json; foo=bar; charset=iso-8859-1", false),
+            ("application/connect+json; charset=iso-8859-1", true),
+            (
+                "application/connect+json; foo=bar; charset=iso-8859-1",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                classify(content_type, CodecFormat::Json, is_streaming),
+                Err(ErrorCode::Internal),
+                "{content_type}"
+            );
+        }
+        assert_eq!(
+            classify(
+                "application/proto; charset=iso-8859-1",
+                CodecFormat::Proto,
+                false
+            ),
+            Ok(())
+        );
     }
 
     /// The unary Connect path shares the streaming classifier, so its rules
