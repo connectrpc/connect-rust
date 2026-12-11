@@ -1,0 +1,5 @@
+# The metadata of a Trailers-Only response is lost on a stream.
+Basic/**/(grpc server impl)/bidi-stream/half-duplex/no-responses
+Duplicate Metadata/**/(grpc server impl)/bidi-stream/half-duplex/error-with-no-responses
+Errors/**/(grpc server impl)/bidi-stream/error-with-metadata
+Errors/**/(grpc server impl)/bidi-stream/half-duplex/error-with-no-responses
