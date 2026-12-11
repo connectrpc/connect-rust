@@ -241,24 +241,54 @@ jobs:
       # No protoc needed: multiservice uses checked-in generated code
       - run: ./examples/multiservice/test.sh
 
-  # Conformance tests: validate protocol compliance.
-  # Matrix runs server and client suites in parallel — the server suite
-  # (~20s) finishes in the shadow of the client suite (~90s), so the
-  # duplicated build is net-faster than running both serially.
+  # Conformance tests: validate protocol compliance, one suite per matrix job.
+  # `server` has no config, so it runs the runner's defaults; `server-connect`
+  # adds zstd and `server-websocket` adds WebSocket streaming. The cases
+  # listed under conformance/known-failing/ are expected to fail.
   conformance:
-    name: Conformance (${{ matrix.mode }})
+    name: Conformance (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          - mode: server
-            config: conformance/config/connect-only.yaml
+          - name: server
+            mode: server
             bin: conformance-server
-          - mode: client
-            config: conformance/config/client-connect-only.yaml
+            args: >-
+              --known-failing @conformance/known-failing/server.txt
+              --known-flaky @conformance/known-failing/server-flaky.txt
+          - name: server-connect
+            mode: server
+            bin: conformance-server
+            args: >-
+              --conf conformance/config/connect-only.yaml
+              --known-failing @conformance/known-failing/server.txt
+              --known-flaky @conformance/known-failing/server-flaky.txt
+          - name: server-websocket
+            mode: server
+            bin: conformance-server
+            args: --conf conformance/config/connect-websocket.yaml
+          - name: client
+            mode: client
             bin: conformance-client
+            args: >-
+              --conf conformance/config/client-connect-only.yaml
+              --known-failing @conformance/known-failing/client-connect.txt
+          - name: client-grpc
+            mode: client
+            bin: conformance-client
+            args: >-
+              --conf conformance/config/client-grpc-only.yaml
+              --known-failing @conformance/known-failing/client-grpc.txt
+              --known-flaky @conformance/known-failing/client-grpc-flaky.txt
+          - name: client-grpc-web
+            mode: client
+            bin: conformance-client
+            args: >-
+              --conf conformance/config/client-grpc-web-only.yaml
+              --known-failing @conformance/known-failing/client-grpc-web.txt
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -270,39 +300,8 @@ jobs:
       - name: Run conformance suite
         run: |
           ./conformance/bin/connectconformance --mode ${{ matrix.mode }} \
-            --conf ${{ matrix.config }} \
+            ${{ matrix.args }} \
             -- ./target/release/${{ matrix.bin }}
-
-  # WebSocket streaming conformance tests: built from connectrpc/conformance
-  # main (v1.1.0-dev, including #1212) until a release is cut.
-  conformance-websocket:
-    name: Conformance (server-websocket)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1 (sha-pinned)
-      - uses: actions/checkout@v4
-        with:
-          repository: connectrpc/conformance
-          ref: 14f033940dd77023e836bbdbc54c41c28dab4788
-          path: .conformance-runner
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: .conformance-runner/go.mod
-          cache-dependency-path: .conformance-runner/go.sum
-      - name: Build conformance runner (v1.1.0-dev)
-        run: |
-          mkdir -p conformance/bin
-          go -C .conformance-runner build -o "$PWD/conformance/bin/connectconformance" ./cmd/connectconformance
-      - name: Build conformance server
-        run: cargo build --locked --release -p connectrpc-conformance --bin conformance-server
-      - name: Run WebSocket conformance suite
-        run: |
-          ./conformance/bin/connectconformance --mode server \
-            --conf conformance/config/connect-websocket.yaml \
-            -- ./target/release/conformance-server
 
   # Verify wasm32 compilation and run browser integration tests
   wasm:

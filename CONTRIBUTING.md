@@ -132,15 +132,22 @@ client implementations. `task conformance:download` fetches the runner;
 
 | Suite | Task | Tests |
 |---|---|---:|
-| Server default (all protocols) | `task conformance:test` | 3600 |
-| Server Connect-only | `task conformance:test-connect-only` | 1192 |
-| Server Connect+TLS | `task conformance:test-connect-tls` | 2396 |
-| Client Connect | `task conformance:test-client-connect-only` | 2580 |
-| Client gRPC | `task conformance:test-client-grpc-only` | 1454 |
-| Client gRPC-Web | `task conformance:test-client-grpc-web-only` | 2838 |
+| Server default (all protocols) | `task conformance:test` | 3856 |
+| Server Connect-only | `task conformance:test-connect-only` | 1314 |
+| Server Connect+TLS | `task conformance:test-connect-tls` | 2640 |
+| Server WebSocket | `task conformance:test-connect-websocket` | 414 |
+| Client Connect | `task conformance:test-client-connect-only` | 2696 |
+| Client gRPC | `task conformance:test-client-grpc-only` | 1514 |
+| Client gRPC-Web | `task conformance:test-client-grpc-web-only` | 2950 |
 
-A healthy run ends with `N passed, 0 failed`. CI runs the server-default
-and the three client suites.
+A healthy run ends with `N passed, 0 failed`. CI runs the server-default,
+server Connect-only, server WebSocket and the three client suites.
+
+Cases that are known to fail are listed, with the reason, in
+`conformance/known-failing/`: one file per suite, plus a `-flaky` file for
+cases that fail only some of the time. The tasks and CI pass these files to
+the runner, which still runs the cases and fails the run if a known-failing
+one passes. A fix removes its cases from the list in the same PR.
 
 ## Checked-In Generated Code
 
@@ -235,4 +242,7 @@ GitHub Actions CI (`.github/workflows/ci.yml`) runs on every push to
 - **Wasm** — `wasm32-unknown-unknown` build of the client example
 - **Latest dependencies** (weekly, separate workflow) — `cargo update` to
   the newest compatible versions, then the test suite
-- **Conformance (server)** / **Conformance (client)** — full suites
+- **Conformance (server)** / **(server-connect)** / **(server-websocket)** /
+  **(client)** / **(client-grpc)** / **(client-grpc-web)** — the
+  server-default, server Connect-only, server WebSocket and three client
+  suites, one matrix job each
