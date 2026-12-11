@@ -1,0 +1,12 @@
+kind: Fixed
+body: |-
+    **A Connect JSON content type must be UTF-8.** The server answers
+    `application/json; charset=iso-8859-1` (and the `application/connect+json`
+    form) with a bodyless HTTP 415 instead of decoding the body as UTF-8, and
+    the client fails a Connect JSON response in another charset with
+    `internal`. `charset=utf-8` in any case, quoted or not, is accepted, other
+    parameters are ignored, and a proto content type ignores the charset.
+    gRPC and gRPC-Web content types are unaffected.
+    `Protocol::detect_from_content_type` returns `None` for a Connect JSON
+    content type in another charset.
+time: 2026-12-10T19:01:00.000000000+00:00
