@@ -1857,6 +1857,26 @@ fn deadline_elapsed(deadline: Option<std::time::Instant>) -> bool {
     deadline.is_some_and(|d| std::time::Instant::now() >= d)
 }
 
+/// As [`map_transport_send_error`], but a transport fault (`unavailable`)
+/// after the deadline has passed is `deadline_exceeded`: a server enforcing
+/// the same deadline resets the stream, and that can beat the local timer.
+fn classify_send_error<E>(
+    err: E,
+    context: &str,
+    deadline: Option<std::time::Instant>,
+) -> ConnectError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let err = map_transport_send_error(err, context);
+    if err.code != ErrorCode::Unavailable || !deadline_elapsed(deadline) {
+        return err;
+    }
+    let cause = err.message.as_deref().unwrap_or(context);
+    ConnectError::deadline_exceeded(format!("deadline elapsed before a response: {cause}"))
+        .with_source(err)
+}
+
 /// Classify a transport error that surfaced while reading a response body.
 ///
 /// A server enforcing the same deadline aborts the RPC independently, so its
@@ -2204,7 +2224,7 @@ where
         let response = transport
             .send(http_request)
             .await
-            .map_err(|e| map_transport_send_error(e, "request failed"))?;
+            .map_err(|e| classify_send_error(e, "request failed", deadline))?;
 
         match config.protocol {
             Protocol::Connect => {
@@ -2349,7 +2369,7 @@ where
         let response = transport
             .send(http_request)
             .await
-            .map_err(|e| map_transport_send_error(e, "GET request failed"))?;
+            .map_err(|e| classify_send_error(e, "GET request failed", deadline))?;
 
         // Response format is identical to POST unary Connect.
         parse_connect_unary_response(response, config, &options, deadline).await
@@ -3588,7 +3608,7 @@ where
         let response = transport
             .send(http_request)
             .await
-            .map_err(|e| map_transport_send_error(e, "request failed"))?;
+            .map_err(|e| classify_send_error(e, "request failed", deadline))?;
 
         make_server_stream(
             response,
@@ -4434,7 +4454,7 @@ where
     let response_task = tokio::spawn(async move {
         response_fut
             .await
-            .map_err(|e| map_transport_send_error(e, "request failed"))
+            .map_err(|e| classify_send_error(e, "request failed", deadline))
     });
 
     Ok(BidiStream {
@@ -4586,7 +4606,7 @@ where
         let response = transport
             .send(http_request)
             .await
-            .map_err(|e| map_transport_send_error(e, "request failed"))?;
+            .map_err(|e| classify_send_error(e, "request failed", deadline))?;
 
         // For gRPC, the response is envelope-framed like a unary gRPC response
         // (single data envelope + trailers). Reuse parse_grpc_unary_response.
@@ -10535,6 +10555,59 @@ mod tests {
             source.downcast_ref::<ConnectError>().map(|e| e.code),
             Some(ErrorCode::Internal)
         );
+    }
+
+    /// A transport fault after the deadline is `deadline_exceeded`; before
+    /// it, or with another code, the error is unchanged.
+    #[test]
+    fn a_send_failure_after_the_deadline_is_deadline_exceeded() {
+        let reset = || std::io::Error::other("stream reset");
+        let now = std::time::Instant::now();
+        let elapsed = Some(now - Duration::from_millis(1));
+        let pending = Some(now + Duration::from_secs(60));
+
+        let err = classify_send_error(reset(), "request failed", elapsed);
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+        let message = err.message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("request failed: stream reset"),
+            "{message}"
+        );
+        let source = std::error::Error::source(&err).expect("send error must stay attached");
+        assert_eq!(
+            source.downcast_ref::<ConnectError>().map(|e| e.code),
+            Some(ErrorCode::Unavailable)
+        );
+
+        for deadline in [pending, None] {
+            let err = classify_send_error(reset(), "request failed", deadline);
+            assert_eq!(err.code, ErrorCode::Unavailable);
+        }
+
+        let classified = ConnectError::permission_denied("no");
+        let err = classify_send_error(classified, "request failed", elapsed);
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+    }
+
+    /// The same rule on a bidi call whose response never starts.
+    #[tokio::test]
+    async fn bidi_send_failure_after_the_deadline_is_deadline_exceeded() {
+        use buffa_types::google::protobuf::StringValue;
+
+        let deadline = Some(std::time::Instant::now() - Duration::from_millis(1));
+        let response_task = tokio::spawn(async move {
+            Err::<Response<Full<Bytes>>, _>(classify_send_error(
+                std::io::Error::other("stream reset"),
+                "request failed",
+                deadline,
+            ))
+        });
+        // Let the task finish before `message()` polls it.
+        tokio::task::yield_now().await;
+        let mut stream = bidi_stream_with_response_task(response_task, deadline);
+        let err = stream.message::<StringValue>().await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+        assert!(std::error::Error::source(&err).is_some(), "{err:?}");
     }
 
     /// The contrast with the test above: a `deadline_exceeded` that the local

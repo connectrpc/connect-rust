@@ -355,7 +355,6 @@ tasks:
         RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode client \
           --conf "{{.ROOT_DIR}}/conformance/config/client-grpc-only.yaml" \
           --known-failing "@{{.KNOWN_FAILING}}/client-grpc.txt" \
-          --known-flaky "@{{.KNOWN_FAILING}}/client-grpc-flaky.txt" \
           -- "{{.CLIENT_BIN}}"
 
   conformance:test-client-grpc-web-only:
