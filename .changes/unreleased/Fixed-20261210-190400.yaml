@@ -1,0 +1,11 @@
+kind: Fixed
+body: |-
+    **A request the server resets at the deadline is `deadline_exceeded`, not
+    `unavailable`.** A server that enforces the call's deadline resets the
+    stream on its own, and when it had not yet sent response headers the
+    client saw that reset as a failed send. If the reset arrived before the
+    client's own timer fired, the call reported `unavailable`; which of the
+    two won varied from run to run. A transport failure that arrives after
+    the deadline has passed is now `deadline_exceeded`, with the transport
+    error kept as its `source()`, as a failed body read already was.
+time: 2026-12-10T19:04:00.000000000+00:00

@@ -2356,9 +2356,9 @@ renderer that also walks the source chain, such as `anyhow`'s `{:#}`,
 will print it twice. Errors with no transport cause behind them do not
 carry a source: the call deadline (`with_timeout` /
 `with_default_timeout`) when the local timer fires, request
-construction and encoding failures, and response decoding. A body read
-that fails after the deadline has passed is reported as
-`deadline_exceeded` but keeps the read error as its source, since the
+construction and encoding failures, and response decoding. A send or
+body read that fails after the deadline has passed is reported as
+`deadline_exceeded` but keeps the original error as its source, since the
 reset that ended the stream is still the most specific fact about the
 failure. A custom `ClientTransport` that returns its own `ConnectError`
 from `send` should call `.with_source(..)` itself, or build the error
