@@ -847,7 +847,7 @@ impl Handshake {
         let limit = policy.moderate(client_timeout, path);
         if limit == Some(Duration::ZERO) {
             return Err(ConnectError::deadline_exceeded(
-                "the request's timeout is zero, so its deadline has passed",
+                "the client's deadline was zero",
             ));
         }
         let deadline = limit.and_then(|limit| self.accepted_at.checked_add(limit));
