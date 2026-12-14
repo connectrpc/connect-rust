@@ -842,16 +842,14 @@ impl Handshake {
         &self,
         policy: &DeadlinePolicy,
     ) -> Result<(Option<Instant>, Option<Instant>), ConnectError> {
-        let client_timeout = match self.timeout.clone()? {
-            Some(Duration::ZERO) => {
-                return Err(ConnectError::deadline_exceeded(
-                    "the client's deadline was zero",
-                ));
-            }
-            timeout => timeout,
-        };
+        let client_timeout = self.timeout.clone()?;
         let path = self.procedure.strip_prefix('/').unwrap_or(&self.procedure);
         let limit = policy.moderate(client_timeout, path);
+        if limit == Some(Duration::ZERO) {
+            return Err(ConnectError::deadline_exceeded(
+                "the request's timeout is zero, so its deadline has passed",
+            ));
+        }
         let deadline = limit.and_then(|limit| self.accepted_at.checked_add(limit));
         let opening = self
             .config
@@ -1199,12 +1197,15 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_timeout_is_refused_whatever_the_deadline_policy() {
-        let policy = DeadlinePolicy::new().with_min(Duration::from_secs(2));
+    fn a_zero_timeout_is_refused_unless_the_policy_lifts_it() {
         let err = handshake_with_timeout(Some(Duration::ZERO))
-            .deadlines(&policy)
+            .deadlines(&DeadlinePolicy::new())
             .unwrap_err();
         assert_eq!(err.code, crate::ErrorCode::DeadlineExceeded);
+
+        let policy = DeadlinePolicy::new().with_min(Duration::from_secs(2));
+        let limit = session_limit(&policy, Some(Duration::ZERO));
+        assert_eq!(limit, Some(Duration::from_secs(2)));
     }
 
     #[test]

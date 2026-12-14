@@ -10,5 +10,6 @@ body: |-
     it used to reach the handler, which could still succeed if it finished
     immediately. The zero check runs after the `DeadlinePolicy`, so
     `DeadlinePolicy::with_min` lifts a zero timeout for servers that must
-    tolerate clients sending one.
+    tolerate clients sending one. WebSocket calls, which refused a zero
+    timeout before applying the policy, now do the same.
 time: 2026-12-10T19:00:00.000000000+00:00
