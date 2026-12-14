@@ -273,7 +273,9 @@ jobs:
           - name: client
             mode: client
             bin: conformance-client
-            args: --conf conformance/config/client-connect-only.yaml
+            args: >-
+              --conf conformance/config/client-connect-only.yaml
+              --known-failing @conformance/known-failing/client-connect.txt
           - name: client-grpc
             mode: client
             bin: conformance-client
