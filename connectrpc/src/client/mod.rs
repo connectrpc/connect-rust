@@ -3344,6 +3344,8 @@ where
     /// cut the stream (matches grpc-go / connect-go RST_STREAM CANCEL
     /// handling); with trailers present it's `unknown`, without any it's
     /// `internal` — each matching grpc-go.
+    ///
+    /// With an OK status, a body cut inside an envelope is `internal`.
     fn classify_grpc_end(&self, trailers: Option<http::HeaderMap>) -> StreamEnd {
         debug_assert!(
             matches!(self.protocol, Protocol::Grpc | Protocol::GrpcWeb),
@@ -3356,9 +3358,14 @@ where
             None => {
                 let has_status = |h: &http::HeaderMap| h.contains_key("grpc-status");
                 let trailers_only = !self.saw_body_data;
-                if trailers.as_ref().is_some_and(has_status)
-                    || (trailers_only && has_status(&self.headers))
-                {
+                let status_arrived = trailers.as_ref().is_some_and(has_status)
+                    || (trailers_only && has_status(&self.headers));
+                if status_arrived && self.assembler.has_partial() {
+                    // The body was cut inside an envelope.
+                    Err(ConnectError::internal(
+                        "response ended with an incomplete envelope",
+                    ))
+                } else if status_arrived {
                     Ok(())
                 } else if deadline_elapsed(self.deadline) {
                     Err(ConnectError::deadline_exceeded("request timeout"))
@@ -7690,6 +7697,48 @@ mod tests {
         assert!(stream.message().await.unwrap().is_none());
         assert!(stream.error().is_none());
         assert!(stream.trailers().is_some());
+    }
+
+    /// A body cut inside an envelope is `internal` even with `grpc-status: 0`.
+    #[tokio::test]
+    async fn grpc_ok_trailers_after_truncated_frame_is_internal() {
+        use buffa_types::google::protobuf::__buffa::view::StringValueView;
+        use http_body::Frame;
+        use http_body_util::StreamBody;
+
+        // One complete message, then a cut payload or a cut prefix.
+        let complete: &[u8] = &[0, 0, 0, 0, 0];
+        for tail in [&[0u8, 0, 0, 0, 10, 1, 2, 3][..], &[0u8, 0, 0][..]] {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", "0".parse().unwrap());
+            let frames: Vec<Result<Frame<Bytes>, std::convert::Infallible>> = vec![
+                Ok(Frame::data(Bytes::from([complete, tail].concat()))),
+                Ok(Frame::trailers(trailers)),
+            ];
+            let body = StreamBody::new(futures::stream::iter(frames));
+
+            let mut stream: ServerStream<_, StringValueView<'static>> = ServerStream {
+                element_memory_limit: None,
+                headers: http::HeaderMap::new(),
+                body,
+                frame: Bytes::new(),
+                assembler: EnvelopeAssembler::new(1024),
+                encoding: None,
+                compression: CompressionRegistry::new(),
+                codec_format: CodecFormat::Proto,
+                protocol: Protocol::Grpc,
+                max_message_size: 1024,
+                deadline: None,
+                end: None,
+                saw_body_data: false,
+                _phantom: PhantomData,
+            };
+
+            assert!(stream.message().await.unwrap().is_some());
+            let err = stream.message().await.expect_err("truncation must fail");
+            assert_eq!(err.code, ErrorCode::Internal);
+            assert!(stream.trailers().is_some());
+        }
     }
 
     /// gRPC EOF with no trailers at all is a protocol violation — it must
