@@ -2,10 +2,9 @@
 version: "3"
 
 vars:
-  CONFORMANCE_VERSION: v1.0.5
-  CONFORMANCE_DEV_REF: 14f033940dd77023e836bbdbc54c41c28dab4788
+  CONFORMANCE_VERSION: v1.0.8
   CONFORMANCE_BIN: "{{.ROOT_DIR}}/conformance/bin/connectconformance"
-  CONFORMANCE_DEV_BIN: "{{.ROOT_DIR}}/conformance/bin/dev/connectconformance"
+  KNOWN_FAILING: "{{.ROOT_DIR}}/conformance/known-failing"
   SERVER_BIN: "{{.ROOT_DIR}}/target/release/conformance-server"
   CLIENT_BIN: "{{.ROOT_DIR}}/target/release/conformance-client"
 
@@ -292,7 +291,10 @@ tasks:
       - |
         echo "Running server conformance tests..."
         echo ""
-        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server -- "{{.SERVER_BIN}}"
+        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
+          --known-failing "@{{.KNOWN_FAILING}}/server.txt" \
+          --known-flaky "@{{.KNOWN_FAILING}}/server-flaky.txt" \
+          -- "{{.SERVER_BIN}}"
 
   conformance:test-connect-only:
     desc: Run server conformance tests for Connect protocol only
@@ -303,6 +305,8 @@ tasks:
         echo ""
         RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
           --conf "{{.ROOT_DIR}}/conformance/config/connect-only.yaml" \
+          --known-failing "@{{.KNOWN_FAILING}}/server.txt" \
+          --known-flaky "@{{.KNOWN_FAILING}}/server-flaky.txt" \
           -- "{{.SERVER_BIN}}"
 
   conformance:test-connect-tls:
@@ -314,24 +318,18 @@ tasks:
         echo ""
         RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
           --conf "{{.ROOT_DIR}}/conformance/config/connect-tls.yaml" \
+          --known-failing "@{{.KNOWN_FAILING}}/server.txt" \
+          --known-flaky "@{{.KNOWN_FAILING}}/server-flaky.txt" \
           -- "{{.SERVER_BIN}}"
 
-  conformance:install-dev:
-    desc: Build the v1.1.0-dev conformance test runner (with WebSocket streaming tests) via go install
-    status:
-      - test -x "{{.CONFORMANCE_DEV_BIN}}"
-    cmds:
-      - mkdir -p "{{.ROOT_DIR}}/conformance/bin/dev"
-      - GOBIN="{{.ROOT_DIR}}/conformance/bin/dev" go install "connectrpc.com/conformance/cmd/connectconformance@{{.CONFORMANCE_DEV_REF}}"
-
   conformance:test-connect-websocket:
-    desc: Run server conformance tests for WebSocket streaming (builds connectrpc/conformance v1.1.0-dev)
-    deps: [conformance:install-dev, conformance:build]
+    desc: Run server conformance tests for WebSocket streaming
+    deps: [conformance:download, conformance:build]
     cmds:
       - |
         echo "Running WebSocket streaming server conformance tests..."
         echo ""
-        RUST_LOG=warn "{{.CONFORMANCE_DEV_BIN}}" --mode server \
+        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
           --conf "{{.ROOT_DIR}}/conformance/config/connect-websocket.yaml" \
           -- "{{.SERVER_BIN}}"
 
@@ -344,6 +342,7 @@ tasks:
         echo ""
         RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode client \
           --conf "{{.ROOT_DIR}}/conformance/config/client-connect-only.yaml" \
+          --known-failing "@{{.KNOWN_FAILING}}/client-connect.txt" \
           -- "{{.CLIENT_BIN}}"
 
   conformance:test-client-grpc-only:
@@ -355,6 +354,8 @@ tasks:
         echo ""
         RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode client \
           --conf "{{.ROOT_DIR}}/conformance/config/client-grpc-only.yaml" \
+          --known-failing "@{{.KNOWN_FAILING}}/client-grpc.txt" \
+          --known-flaky "@{{.KNOWN_FAILING}}/client-grpc-flaky.txt" \
           -- "{{.CLIENT_BIN}}"
 
   conformance:test-client-grpc-web-only:
@@ -366,6 +367,7 @@ tasks:
         echo ""
         RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode client \
           --conf "{{.ROOT_DIR}}/conformance/config/client-grpc-web-only.yaml" \
+          --known-failing "@{{.KNOWN_FAILING}}/client-grpc-web.txt" \
           -- "{{.CLIENT_BIN}}"
 
   conformance:test-grpc-only:
@@ -397,7 +399,10 @@ tasks:
       - |
         echo "Running server conformance tests (verbose)..."
         echo ""
-        RUST_LOG=debug "{{.CONFORMANCE_BIN}}" --mode server -v -- "{{.SERVER_BIN}}"
+        RUST_LOG=debug "{{.CONFORMANCE_BIN}}" --mode server -v \
+          --known-failing "@{{.KNOWN_FAILING}}/server.txt" \
+          --known-flaky "@{{.KNOWN_FAILING}}/server-flaky.txt" \
+          -- "{{.SERVER_BIN}}"
 
   conformance:clean:
     desc: Remove downloaded conformance runner

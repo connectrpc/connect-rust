@@ -1,0 +1,9 @@
+kind: Fixed
+body: |-
+    **The server refuses a malformed or zero timeout.** A malformed
+    `Connect-Timeout-Ms` or `grpc-timeout` was ignored, so the RPC ran without
+    the client's deadline; it now fails with `invalid_argument`. A zero
+    timeout now fails with `deadline_exceeded` before the handler is called,
+    unless `DeadlinePolicy::with_min` lifts it. WebSocket calls now apply the
+    policy before the zero check too.
+time: 2026-12-10T19:00:00.000000000+00:00

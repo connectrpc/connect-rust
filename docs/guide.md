@@ -1978,7 +1978,9 @@ Connect and gRPC clients send a per-request timeout header
 trusts that value verbatim: a `Connect-Timeout-Ms: 1` request cancels
 the handler mid-write, while a `Connect-Timeout-Ms: 86400000` request
 holds a worker for 24 hours, and a request with no timeout header runs
-unbounded. `DeadlinePolicy` gives the server the say.
+unbounded. `DeadlinePolicy` gives the server the say. (Whatever the policy,
+a malformed timeout header fails the call with `invalid_argument`, and an
+effective timeout of zero fails it with `deadline_exceeded`.)
 
 ```rust,ignore
 use connectrpc::{ConnectRpcService, DeadlinePolicy};
@@ -2025,9 +2027,9 @@ Why each knob:
   first polled (stream-setup latency before that is not counted) and
   resets on each yielded item.
 
-`DeadlinePolicy::new()` with no `with_*` calls is a no-op that
-preserves the prior default behavior. Existing services see no change
-without opting in.
+`DeadlinePolicy::new()` with no `with_*` calls clamps nothing and
+supplies no default; only the malformed and zero-timeout checks above
+still apply.
 
 When a client value is clamped, a `tracing::debug!` event fires on
 target `connectrpc::deadline` with the path and before/after
@@ -2354,9 +2356,9 @@ renderer that also walks the source chain, such as `anyhow`'s `{:#}`,
 will print it twice. Errors with no transport cause behind them do not
 carry a source: the call deadline (`with_timeout` /
 `with_default_timeout`) when the local timer fires, request
-construction and encoding failures, and response decoding. A body read
-that fails after the deadline has passed is reported as
-`deadline_exceeded` but keeps the read error as its source, since the
+construction and encoding failures, and response decoding. A send or
+body read that fails after the deadline has passed is reported as
+`deadline_exceeded` but keeps the original error as its source, since the
 reset that ended the stream is still the most specific fact about the
 failure. A custom `ClientTransport` that returns its own `ConnectError`
 from `send` should call `.with_source(..)` itself, or build the error
