@@ -1978,7 +1978,9 @@ Connect and gRPC clients send a per-request timeout header
 trusts that value verbatim: a `Connect-Timeout-Ms: 1` request cancels
 the handler mid-write, while a `Connect-Timeout-Ms: 86400000` request
 holds a worker for 24 hours, and a request with no timeout header runs
-unbounded. `DeadlinePolicy` gives the server the say.
+unbounded. `DeadlinePolicy` gives the server the say. (Whatever the policy,
+a malformed timeout header fails the call with `invalid_argument`, and an
+effective timeout of zero fails it with `deadline_exceeded`.)
 
 ```rust,ignore
 use connectrpc::{ConnectRpcService, DeadlinePolicy};
@@ -2025,9 +2027,9 @@ Why each knob:
   first polled (stream-setup latency before that is not counted) and
   resets on each yielded item.
 
-`DeadlinePolicy::new()` with no `with_*` calls is a no-op that
-preserves the prior default behavior. Existing services see no change
-without opting in.
+`DeadlinePolicy::new()` with no `with_*` calls clamps nothing and
+supplies no default; only the malformed and zero-timeout checks above
+still apply.
 
 When a client value is clamped, a `tracing::debug!` event fires on
 target `connectrpc::deadline` with the path and before/after

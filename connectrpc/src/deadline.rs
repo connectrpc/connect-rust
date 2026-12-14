@@ -49,9 +49,13 @@ use crate::handler::BoxStream;
 ///
 /// [`DeadlinePolicy::new`] is a no-op policy: `min` is zero, `max` and
 /// `default` are unset, and `enforce_on_streams` and `inter_message_timeout`
-/// are off. Existing services that don't set a policy see no behavioral
-/// change relative to prior releases. Services expecting untrusted clients
-/// should set at least a [`with_max`] cap.
+/// are off, so it clamps nothing and supplies no default. Services
+/// expecting untrusted clients should set at least a [`with_max`] cap.
+///
+/// Whatever the policy, a malformed timeout header fails the RPC with
+/// `invalid_argument`, and an effective timeout of zero fails it with
+/// `deadline_exceeded`. The zero check follows the policy, so a `min`
+/// above zero lifts it.
 ///
 /// ## Combination matrix
 ///
@@ -63,7 +67,8 @@ use crate::handler::BoxStream;
 /// | `1ms` | `10ms` | clamped up to `min` (debug log) |
 /// | `500ms` | `100ms` | clamped down to `max` (debug log) |
 /// | (none) | `50ms` | `default` applied |
-/// | `garbage` | `50ms` | unparseable header treated as absent |
+/// | `0` | `10ms` | clamped up to `min`; with `min = 0`, `deadline_exceeded` |
+/// | `garbage` | (RPC fails) | `invalid_argument`, policy not consulted |
 /// | (none, no `default`) | (none) | unbounded |
 ///
 /// ## Example
@@ -92,7 +97,7 @@ pub struct DeadlinePolicy {
     min: Duration,
     /// Cap: client values above this are clamped down. `None` = no cap.
     max: Option<Duration>,
-    /// Applied when the client asserts no timeout (or an unparseable one).
+    /// Applied when the client asserts no timeout.
     default: Option<Duration>,
     /// Whether to wrap streaming bodies (server/bidi) in the absolute
     /// deadline. `false` (the default) preserves the prior default
@@ -241,7 +246,7 @@ impl DeadlinePolicy {
     ///
     /// Returns the *effective* timeout the server will enforce: `client`
     /// clamped to `[min, max]`, or `default` when `client` is `None`
-    /// (the request had no timeout header or the header was unparseable).
+    /// (the request had no timeout header).
     /// Returns `None` when there is no effective bound.
     ///
     /// When clamping changes the client's value, emits a
