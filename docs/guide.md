@@ -983,7 +983,7 @@ gRPC/gRPC-Web stream that ends without a usable `grpc-status` — comes
 back as `Err`, sticky across calls. The `error()` and `trailers()`
 accessors remain available afterwards for post-hoc inspection. For a gRPC
 Trailers-Only reply, where the server sent no message and the status came in
-the response headers, `trailers()` is that header block.
+the response headers, `trailers()` is those headers less `content-type`.
 
 Dropping a client-streaming call cancels it: the request body is dropped
 with the future, so messages the stream had not yet yielded never reach
