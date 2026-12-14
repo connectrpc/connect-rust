@@ -254,6 +254,14 @@ const RESPONSE_BUFFER_TRAILER_SLACK: usize = 64 * 1024;
 /// [`RESPONSE_BUFFER_TRAILER_SLACK`], which only sizes the unary buffer.
 const MAX_GRPC_WEB_TRAILER_SIZE: usize = 1024 * 1024;
 
+/// The trailers of a gRPC Trailers-Only reply: its one header block, less
+/// `content-type` (as in connect-go).
+fn trailers_only_metadata(headers: &http::HeaderMap) -> http::HeaderMap {
+    let mut trailers = headers.clone();
+    trailers.remove(http::header::CONTENT_TYPE);
+    trailers
+}
+
 /// The envelope assembler for a streaming response body.
 fn response_assembler(protocol: Protocol, max_message_size: usize) -> EnvelopeAssembler {
     let assembler = EnvelopeAssembler::new(max_message_size);
@@ -3372,8 +3380,10 @@ where
     /// handling); with trailers present it's `unknown`, without any it's
     /// `internal` — each matching grpc-go.
     ///
+    /// A Trailers-Only OK end reports its [`trailers_only_metadata`].
+    ///
     /// With an OK status, a body cut inside an envelope is `internal`.
-    fn classify_grpc_end(&self, trailers: Option<http::HeaderMap>) -> StreamEnd {
+    fn classify_grpc_end(&self, mut trailers: Option<http::HeaderMap>) -> StreamEnd {
         debug_assert!(
             matches!(self.protocol, Protocol::Grpc | Protocol::GrpcWeb),
             "Connect ends classify in process_end_stream / the missing-END_STREAM arm"
@@ -3393,6 +3403,9 @@ where
                         "response ended with an incomplete envelope",
                     ))
                 } else if status_arrived {
+                    if trailers.is_none() {
+                        trailers = Some(trailers_only_metadata(&self.headers));
+                    }
                     Ok(())
                 } else if deadline_elapsed(self.deadline) {
                     Err(ConnectError::deadline_exceeded("request timeout"))
@@ -3414,6 +3427,9 @@ where
     /// Only populated after [`message()`](Self::message) reports the end of
     /// the stream, and only when termination metadata was received — for
     /// both the `Ok(None)` and `Err` ends.
+    ///
+    /// For a gRPC or gRPC-Web Trailers-Only reply this is the response header
+    /// block, less `content-type`.
     #[must_use]
     pub fn trailers(&self) -> Option<&http::HeaderMap> {
         self.end.as_ref().and_then(|e| e.trailers.as_ref())
@@ -4004,6 +4020,8 @@ impl<Req> std::fmt::Debug for BidiSendHalf<Req> {
 pub struct BidiRecvHalf<B, RespView> {
     // State machine: AwaitingHeaders -> Constructing -> Ready or Failed
     recv: RecvState<B, RespView>,
+    /// The trailers of a Trailers-Only error, which never builds a stream.
+    failed_trailers: Option<http::HeaderMap>,
     /// Config snapshot for constructing ServerStream when headers arrive.
     /// Captured by value (not &) because the stream outlives call_bidi_stream.
     stream_config: StreamConfig,
@@ -4220,6 +4238,10 @@ where
                     match result {
                         Ok(stream) => self.recv = RecvState::Ready(stream),
                         Err(e) => {
+                            let headers = e.response_headers();
+                            if headers.contains_key("grpc-status") {
+                                self.failed_trailers = Some(trailers_only_metadata(headers));
+                            }
                             self.recv = RecvState::Failed(e.clone());
                             return Err(e);
                         }
@@ -4233,21 +4255,28 @@ where
 
     /// Response headers. `None` until the first [`message()`](Self::message)
     /// call completes response initialization (a cancelled first `message()`
-    /// can leave this `None` even after the HEADERS frame arrived).
+    /// can leave this `None` even after the HEADERS frame arrived). After a
+    /// failed response, the headers its error carries, if any.
     #[must_use]
     pub fn headers(&self) -> Option<&http::HeaderMap> {
         match &self.recv {
             RecvState::Ready(s) => Some(s.headers()),
+            // A failed response's headers ride on its error.
+            RecvState::Failed(e) if !e.response_headers().is_empty() => Some(e.response_headers()),
             _ => None,
         }
     }
 
     /// Trailing metadata. Only populated after [`message()`](Self::message)
     /// reports the end of the stream (`Ok(None)` or the terminal `Err`).
+    ///
+    /// For a gRPC or gRPC-Web Trailers-Only reply, OK or an error, this is
+    /// the response header block, less `content-type`.
     #[must_use]
     pub fn trailers(&self) -> Option<&http::HeaderMap> {
         match &self.recv {
             RecvState::Ready(s) => s.trailers(),
+            RecvState::Failed(_) => self.failed_trailers.as_ref(),
             _ => None,
         }
     }
@@ -4481,6 +4510,7 @@ where
         },
         recv: BidiRecvHalf {
             recv: RecvState::AwaitingHeaders(response_task),
+            failed_trailers: None,
             stream_config: StreamConfig {
                 protocol: config.protocol,
                 codec_format: config.codec_format,
@@ -6616,6 +6646,7 @@ mod tests {
             },
             recv: BidiRecvHalf {
                 recv: RecvState::AwaitingHeaders(response_task),
+                failed_trailers: None,
                 stream_config: StreamConfig {
                     element_memory_limit: None,
                     protocol: Protocol::Connect,
@@ -7934,6 +7965,80 @@ mod tests {
         assert!(stream.error().is_none());
         // Stays clean on re-poll, too.
         assert!(stream.message().await.unwrap().is_none());
+    }
+
+    /// A Trailers-Only OK reply's header block, less `content-type`, is its
+    /// trailers too.
+    #[tokio::test]
+    async fn grpc_web_trailers_only_ok_surfaces_headers_as_trailers() {
+        use buffa_types::google::protobuf::__buffa::view::StringValueView;
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert("content-type", "application/grpc-web".parse().unwrap());
+        headers.insert("grpc-status", "0".parse().unwrap());
+        headers.insert("x-custom-trailer", "bing".parse().unwrap());
+        let mut stream: ServerStream<_, StringValueView<'static>> = ServerStream {
+            element_memory_limit: None,
+            headers,
+            body: Full::new(Bytes::new()),
+            frame: Bytes::new(),
+            assembler: EnvelopeAssembler::new(1024),
+            encoding: None,
+            compression: CompressionRegistry::new(),
+            codec_format: CodecFormat::Proto,
+            protocol: Protocol::GrpcWeb,
+            max_message_size: 1024,
+            deadline: None,
+            end: None,
+            saw_body_data: false,
+            _phantom: PhantomData,
+        };
+
+        assert!(stream.message().await.unwrap().is_none());
+        let trailers = stream
+            .trailers()
+            .expect("trailers-only headers are trailers");
+        assert_eq!(trailers.get("x-custom-trailer").unwrap(), "bing");
+        assert!(!trailers.contains_key("content-type"));
+        assert_eq!(stream.headers().get("x-custom-trailer").unwrap(), "bing");
+    }
+
+    /// A Trailers-Only error keeps its headers and trailers on a bidi call.
+    #[tokio::test]
+    async fn bidi_trailers_only_error_keeps_headers_and_trailers() {
+        use buffa_types::google::protobuf::StringValue;
+
+        let response_task = tokio::spawn(async {
+            Ok::<_, ConnectError>(
+                Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header("content-type", "application/grpc-web+proto")
+                    .header("grpc-status", "16")
+                    .header("grpc-message", "unauthenticated")
+                    .header("x-custom-header", "foo")
+                    .header("x-custom-trailer", "bing")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+        });
+        let mut stream = bidi_stream_with_response_task(response_task, None);
+        stream.recv.stream_config.protocol = Protocol::GrpcWeb;
+
+        let err = stream
+            .message::<StringValue>()
+            .await
+            .expect_err("trailers-only error status must surface");
+        assert_eq!(err.code, ErrorCode::Unauthenticated);
+        assert_eq!(
+            stream.headers().unwrap().get("x-custom-header").unwrap(),
+            "foo"
+        );
+        // The header block, less `content-type`.
+        let trailers = stream.trailers().unwrap();
+        assert_eq!(trailers.get("x-custom-trailer").unwrap(), "bing");
+        assert_eq!(trailers.get("grpc-status").unwrap(), "16");
+        assert!(!trailers.contains_key("content-type"));
+        assert!(stream.headers().unwrap().contains_key("content-type"));
     }
 
     /// Trailers that arrive without any `grpc-status` are as broken as no
