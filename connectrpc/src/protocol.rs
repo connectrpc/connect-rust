@@ -16,6 +16,8 @@ use http::HeaderMap;
 use http::header::CONTENT_TYPE;
 
 use crate::codec::CodecFormat;
+#[cfg(feature = "json")]
+use crate::codec::has_unsupported_charset;
 
 /// Pre-parsed header names for response building.
 ///
@@ -80,7 +82,8 @@ pub struct RequestProtocol {
 impl Protocol {
     /// Detect the protocol, codec format, and streaming mode from request headers.
     ///
-    /// Returns `None` if the Content-Type doesn't match any known protocol.
+    /// Returns `None` if the Content-Type doesn't match any known protocol, or
+    /// is Connect JSON in a non-UTF-8 `charset`.
     pub fn detect(headers: &HeaderMap) -> Option<RequestProtocol> {
         let content_type = headers.get(CONTENT_TYPE)?.to_str().ok()?;
         Self::detect_from_content_type(content_type)
@@ -89,8 +92,12 @@ impl Protocol {
     /// Detect the protocol from a Content-Type string.
     ///
     /// Returns `None` if the content type doesn't match any known protocol.
+    /// Parameters are ignored, except that Connect JSON in a non-UTF-8
+    /// `charset` is `None`.
     pub fn detect_from_content_type(content_type: &str) -> Option<RequestProtocol> {
-        // Strip any parameters (e.g., charset) after semicolon
+        // Match on the media type; only the JSON arms read the parameters.
+        #[cfg(feature = "json")]
+        let full_content_type = content_type;
         let content_type = content_type
             .split(';')
             .next()
@@ -144,7 +151,7 @@ impl Protocol {
             let codec_format = match rest {
                 "proto" => CodecFormat::Proto,
                 #[cfg(feature = "json")]
-                "json" => CodecFormat::Json,
+                "json" if !has_unsupported_charset(full_content_type) => CodecFormat::Json,
                 _ => return None,
             };
             return Some(RequestProtocol {
@@ -166,12 +173,14 @@ impl Protocol {
                 is_text_mode: false,
             }),
             #[cfg(feature = "json")]
-            "application/json" => Some(RequestProtocol {
-                protocol: Protocol::Connect,
-                codec_format: CodecFormat::Json,
-                is_streaming: false,
-                is_text_mode: false,
-            }),
+            "application/json" if !has_unsupported_charset(full_content_type) => {
+                Some(RequestProtocol {
+                    protocol: Protocol::Connect,
+                    codec_format: CodecFormat::Json,
+                    is_streaming: false,
+                    is_text_mode: false,
+                })
+            }
             _ => None,
         }
     }
@@ -396,6 +405,45 @@ mod tests {
         let result = Protocol::detect_from_content_type("application/json; charset=utf-8").unwrap();
         assert_eq!(result.protocol, Protocol::Connect);
         assert_eq!(result.codec_format, CodecFormat::Json);
+    }
+
+    /// Only Connect JSON checks the charset.
+    #[cfg(feature = "json")]
+    #[test]
+    fn test_detect_rejects_unsupported_json_charset() {
+        for ct in [
+            "application/json; charset=UTF-8",
+            "application/json; charset=\"utf-8\"",
+            "application/json; foo=bar; charset=utf-8",
+            "application/connect+json; charset=utf-8; foo=bar",
+            "application/grpc+json; charset=iso-8859-1",
+        ] {
+            let detected = Protocol::detect_from_content_type(ct);
+            assert_eq!(
+                detected.map(|rp| rp.codec_format),
+                Some(CodecFormat::Json),
+                "{ct}"
+            );
+        }
+        for ct in [
+            "application/json; charset=iso-8859-1",
+            "application/json; foo=bar; charset=iso-8859-1",
+            "application/connect+json; charset=iso-8859-1",
+            "application/connect+json; foo=bar; charset=iso-8859-1",
+        ] {
+            assert!(Protocol::detect_from_content_type(ct).is_none(), "{ct}");
+        }
+        for ct in [
+            "application/proto; charset=iso-8859-1",
+            "application/connect+proto; charset=iso-8859-1",
+        ] {
+            let detected = Protocol::detect_from_content_type(ct);
+            assert_eq!(
+                detected.map(|rp| rp.codec_format),
+                Some(CodecFormat::Proto),
+                "{ct}"
+            );
+        }
     }
 
     #[cfg(not(feature = "json"))]

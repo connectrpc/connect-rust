@@ -19,8 +19,3 @@ Connect GET Timeout Format Requests/**/digit-separator
 Connect GET Timeout Format Requests/**/unit-suffix
 Connect GET Timeout Format Requests/**/eleven-digits
 Connect GET Timeout Format Requests/**/too-large
-
-# A JSON request in a charset other than UTF-8 is accepted instead of
-# answered with 415.
-Connect JSON Content-Type Parameter Requests/**/unsupported-charset
-Connect JSON Content-Type Parameter Requests/**/unknown-parameter-then-unsupported-charset

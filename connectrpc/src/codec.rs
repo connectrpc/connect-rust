@@ -274,6 +274,21 @@ impl std::fmt::Display for CodecFormat {
     }
 }
 
+/// Whether a content type declares a `charset` other than UTF-8, the only
+/// one Protobuf JSON uses. Names and values are case-insensitive and the
+/// value may be quoted (RFC 9110 §8.3).
+pub(crate) fn has_unsupported_charset(content_type: &str) -> bool {
+    let Some((_media_type, params)) = content_type.split_once(';') else {
+        return false;
+    };
+    params.split(';').any(|param| {
+        param.split_once('=').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("charset")
+                && !value.trim().trim_matches('"').eq_ignore_ascii_case("utf-8")
+        })
+    })
+}
+
 impl CodecFormat {
     /// Parse codec format from content type string.
     ///
@@ -350,6 +365,32 @@ impl CodecFormat {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_utf8_charset_is_supported() {
+        use super::has_unsupported_charset;
+        for supported in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "application/json;charset=UTF-8",
+            "application/json; charset=\"utf-8\"",
+            "application/json; CharSet=Utf-8; foo=bar",
+            "application/json; foo=bar; charset=utf-8",
+            "application/json; foo=bar",
+            "application/json; charset",
+        ] {
+            assert!(!has_unsupported_charset(supported), "{supported}");
+        }
+        for unsupported in [
+            "application/json; charset=iso-8859-1",
+            "application/json; foo=bar; charset=iso-8859-1",
+            "application/json; charset=\"latin1\"",
+            "application/json; charset=",
+            "application/json; charset=utf8",
+        ] {
+            assert!(has_unsupported_charset(unsupported), "{unsupported}");
+        }
+    }
+
     #[cfg(feature = "websocket")]
     #[test]
     fn peer_decode_errors_are_marked_except_this_ends_limit() {

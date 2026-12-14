@@ -1,3 +1,0 @@
-# A JSON response in a charset other than UTF-8 is accepted.
-Connect JSON Content-Type Parameter Responses/**/unsupported-charset
-Connect JSON Content-Type Parameter Responses/**/unknown-parameter-then-unsupported-charset
