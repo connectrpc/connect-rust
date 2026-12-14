@@ -330,6 +330,10 @@ pub trait ClientTransport: Clone + Send + Sync + 'static {
     /// original retained as the [source](ConnectError::with_source); a
     /// transport that builds its own `ConnectError` for such a failure can
     /// use [`ConnectError::unavailable_from_transport`] to match.
+    ///
+    /// One exception: an `unavailable` error that arrives after the call's
+    /// deadline has passed is surfaced as `deadline_exceeded`, with the
+    /// `unavailable` error as its source.
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Send an HTTP request and receive a response.
