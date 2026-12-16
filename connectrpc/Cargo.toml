@@ -1,6 +1,6 @@
 [package]
 name = "connectrpc"
-version = "0.9.0"
+version = "0.10.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -76,6 +76,9 @@ tracing = { workspace = true }
 # Optional: Hyper (for server and/or client)
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
+
+# Optional: WebSocket streaming
+tokio-tungstenite = { workspace = true, optional = true }
 
 # Optional: Axum integration
 axum = { workspace = true, optional = true }
@@ -162,6 +165,17 @@ client-tls = [
 
 # Convenience meta-feature: enable both server and client TLS
 tls = ["server-tls", "client-tls"]
+
+# WebSocket streaming, served on client- and bidi-streaming procedures of a
+# service built with `with_websocket`. The upgrade comes from whatever
+# hyper-based server hosts the service. There is no WebSocket client
+# transport.
+websocket = [
+    "dep:tokio-tungstenite",
+    "dep:hyper",
+    "dep:hyper-util",
+    "hyper-util/tokio",
+]
 
 # Framework integrations
 axum = ["dep:axum"]

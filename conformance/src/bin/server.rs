@@ -19,6 +19,7 @@ use connectrpc::Router;
 use connectrpc::error::ErrorDetail;
 use connectrpc::rustls;
 use connectrpc::server::Server;
+use connectrpc::websocket::WebSocketConfig;
 use connectrpc::{
     RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream, StreamMessage,
 };
@@ -1099,7 +1100,14 @@ async fn main() -> Result<()> {
     };
 
     // Serve requests using our custom hyper-based server
-    let connect_service = ConnectRpcService::new(router).with_limits(limits);
+    let mut connect_service = ConnectRpcService::new(router).with_limits(limits);
+    // The conformance runner sets use_websocket when the server must accept
+    // WebSocket streaming
+    if request.use_websocket {
+        connect_service = connect_service.with_websocket(
+            WebSocketConfig::new().with_allowed_headers(request.websocket_allowed_headers),
+        );
+    }
     bound
         .serve_with_service(connect_service)
         .await
