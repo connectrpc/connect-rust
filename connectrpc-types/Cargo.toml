@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../README.md"
-description = "Shared protobuf message types for connectrpc: google.rpc Status, Code, and the standard error details"
+description = "Shared protobuf message types for connectrpc: google.rpc Status, Code, standard error details, and google.api annotations"
 keywords = ["connectrpc", "grpc", "protobuf", "status", "rpc"]
 categories = ["network-programming", "encoding"]
 

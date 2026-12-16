@@ -1,17 +1,31 @@
 //! Shared protobuf message types for `connectrpc`.
 //!
-//! Today that is [`google.rpc`](google::rpc), vendored from [googleapis]:
-//! [`Status`](google::rpc::Status), the [`Code`](google::rpc::Code) enum,
-//! and the `error_details.proto` payloads that go in error details —
-//! [`BadRequest`](google::rpc::BadRequest),
-//! [`RetryInfo`](google::rpc::RetryInfo),
-//! [`ErrorInfo`](google::rpc::ErrorInfo),
-//! [`QuotaFailure`](google::rpc::QuotaFailure),
-//! [`PreconditionFailure`](google::rpc::PreconditionFailure),
-//! [`ResourceInfo`](google::rpc::ResourceInfo),
-//! [`RequestInfo`](google::rpc::RequestInfo), [`Help`](google::rpc::Help),
-//! [`LocalizedMessage`](google::rpc::LocalizedMessage) and
-//! [`DebugInfo`](google::rpc::DebugInfo).
+//! Today that includes [`google.rpc`](google::rpc) and
+//! [`google.api`](google::api), vendored from [googleapis]:
+//!
+//! - **`google.rpc`**: [`Status`](google::rpc::Status), the
+//!   [`Code`](google::rpc::Code) enum, and the `error_details.proto` payloads
+//!   that go in error details — [`BadRequest`](google::rpc::BadRequest),
+//!   [`RetryInfo`](google::rpc::RetryInfo),
+//!   [`ErrorInfo`](google::rpc::ErrorInfo),
+//!   [`QuotaFailure`](google::rpc::QuotaFailure),
+//!   [`PreconditionFailure`](google::rpc::PreconditionFailure),
+//!   [`ResourceInfo`](google::rpc::ResourceInfo),
+//!   [`RequestInfo`](google::rpc::RequestInfo), [`Help`](google::rpc::Help),
+//!   [`LocalizedMessage`](google::rpc::LocalizedMessage) and
+//!   [`DebugInfo`](google::rpc::DebugInfo).
+//! - **`google.api`**: HTTP transcoding annotations
+//!   ([`Http`](google::api::Http), [`HttpRule`](google::api::HttpRule),
+//!   [`HTTP`](google::api::HTTP)) and AIP resource/field annotations
+//!   ([`ResourceDescriptor`](google::api::ResourceDescriptor),
+//!   [`ResourceReference`](google::api::ResourceReference),
+//!   [`FieldBehavior`](google::api::FieldBehavior),
+//!   [`FieldInfo`](google::api::FieldInfo),
+//!   [`RESOURCE`](google::api::RESOURCE),
+//!   [`RESOURCE_REFERENCE`](google::api::RESOURCE_REFERENCE),
+//!   [`RESOURCE_DEFINITION`](google::api::RESOURCE_DEFINITION),
+//!   [`FIELD_BEHAVIOR`](google::api::FIELD_BEHAVIOR),
+//!   [`FIELD_INFO`](google::api::FIELD_INFO)).
 //!
 //! These are googleapis types, not well-known types, so `buffa-types` does
 //! not carry them. Generating them into each service instead gives every
@@ -134,10 +148,11 @@
 //!
 //! # Using these types from generated code
 //!
-//! A schema that imports `google/rpc/status.proto` (say, a batch response
-//! carrying a `Status` per item) should name this crate rather than generate
-//! the package again, so its fields hold these types. Map the package with
-//! the buffa plugin's `extern_path` option, and keep this crate's
+//! A schema that imports `google/rpc/status.proto` or `google/api/*.proto`
+//! (say, a batch response carrying a `Status` per item, or HTTP/AIP
+//! annotations) should name this crate rather than generate the package again,
+//! so its fields hold these types. Map each package with the buffa plugin's
+//! `extern_path` option, and keep this crate's
 //! [features](#feature-flags) in line with the plugin's `views` and `json`
 //! options:
 //!
@@ -147,6 +162,7 @@
 //!   out: src/generated
 //!   opt:
 //!     - extern_path=.google.rpc=::connectrpc_types::google::rpc
+//!     - extern_path=.google.api=::connectrpc_types::google::api
 //! ```
 //!
 //! With `protoc`, pass it through `--buffa_opt`. The value contains `:`, so
