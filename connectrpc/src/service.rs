@@ -3238,7 +3238,7 @@ fn body_read_error(err: &(dyn std::error::Error + 'static)) -> ConnectError {
 fn discard_request_body<B>(body: B)
 where
     B: Body<Data = Bytes> + Send + 'static,
-    B::Error: std::fmt::Display + Send,
+    B::Error: std::error::Error + Send + Sync + 'static,
 {
     if let Some(drain) = request_body_drain(Box::pin(body), 0, false) {
         crate::spawn_detached(drain);
