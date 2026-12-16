@@ -11,7 +11,7 @@
 //! fence is made inert so rustdoc can never compile comment content as a
 //! doctest (see [`fence_info`]), an unterminated fence is closed at the end
 //! of the comment, and fence open/close detection follows CommonMark
-//! (closers need matching tick counts and no info string; markers indented
+//! (closers need matching tick counts and no info string; openers indented
 //! 4+ spaces are code, not fences). This
 //! module is transitional: if buffa exports an equivalently hardened
 //! sanitizer publicly, this fork should be deleted in favor of it.
@@ -36,21 +36,34 @@
 /// - blank lines: preserved (paragraph breaks);
 /// - prose: escaped via [`sanitize_line`].
 pub(crate) fn sanitize_comment(text: &str) -> String {
-    let raw_lines: Vec<&str> = text.lines().collect();
+    // A bare carriage return ends a line in Markdown, and rustc rejects one in
+    // a doc comment.
+    let raw_lines: Vec<&str> = text.lines().flat_map(|line| line.split('\r')).collect();
     let mut lines: Vec<String> = Vec::with_capacity(raw_lines.len());
     let mut in_code_block = false;
     // The character and run length of the author's fence we are inside, if
-    // any — a closer must match both.
-    let mut open_fence: Option<(char, usize)> = None;
+    // any — a closer must match both — and the column it opens at.
+    let mut open_fence: Option<(char, usize, usize)> = None;
 
     for (idx, line) in raw_lines.iter().enumerate() {
-        if let Some(open) = open_fence {
+        if let Some((ch, len, column)) = open_fence {
             // Anything that does not close the fence (a shorter run, a
             // ```lang line, the other fence character) is fence content.
-            if fence_marker(line).is_some_and(|f| f.closes(open)) {
+            let text = line.trim_start_matches([' ', '\t']);
+            let indent = line.len() - text.len();
+            if indent < column + 4 && fence_marker(text).is_some_and(|f| f.closes((ch, len))) {
+                // Markdown removes up to `column` columns from every line of the
+                // fence, so it might read this marker as the closer. With an
+                // indent of at most three, it always does.
                 open_fence = None;
+                lines.push(" ".repeat(indent.clamp(column, 3)) + text.trim_end());
+            } else if indent < column && !text.is_empty() && !is_indented(line) {
+                // A list item around the fence would end here, and the fence
+                // with it.
+                lines.push(" ".repeat(column) + text);
+            } else {
+                lines.push((*line).to_string());
             }
-            lines.push((*line).to_string());
             continue;
         }
 
@@ -77,13 +90,27 @@ pub(crate) fn sanitize_comment(text: &str) -> String {
         }
 
         if let Some(fence) = fence_marker(line) {
-            open_fence = Some((fence.ch, fence.len));
-            let run = fence.ch.to_string().repeat(fence.len);
-            lines.push(format!("{}{run}{}", fence.indent, fence_info(fence.info)));
+            let column = fence.indent.len();
+            open_fence = Some((fence.ch, fence.len, column));
+            lines.push(fence.opener(column));
         } else if is_indented(line) {
             lines.push("```text".to_string());
             in_code_block = true;
             lines.push(strip_indent(line));
+        } else if let Some(start) = list_item_code(line) {
+            // An escaped marker starts a plain paragraph.
+            let (marker, code) = line.split_at(start);
+            let escape = marker.find(LIST_MARKERS).unwrap_or_default();
+            let marker = format!("{}\\{}", &marker[..escape], &marker[escape..]);
+            if let Some(fence) = fence_marker(code) {
+                // On a line of its own, the fence still ends at its closer.
+                let column = start.min(3);
+                open_fence = Some((fence.ch, fence.len, column));
+                lines.push(marker.trim_end().to_string());
+                lines.push(fence.opener(column));
+            } else {
+                lines.push(marker + &sanitize_line(code));
+            }
         } else {
             lines.push(sanitize_line(line));
         }
@@ -92,11 +119,11 @@ pub(crate) fn sanitize_comment(text: &str) -> String {
     if in_code_block {
         lines.push("```".to_string());
     }
-    if let Some((ch, len)) = open_fence {
+    if let Some((ch, len, column)) = open_fence {
         // An unterminated fence would swallow the rest of the doc block
         // (including any generator-authored text appended after the proto
         // comment); close it with a matching fence.
-        lines.push(ch.to_string().repeat(len));
+        lines.push(" ".repeat(column) + &ch.to_string().repeat(len));
     }
 
     lines.join("\n")
@@ -117,6 +144,9 @@ pub(crate) fn sanitize_comment(text: &str) -> String {
 /// - `ignore-<target>` tokens are dropped. rustdoc reads them as a target
 ///   *list* that replaces a plain `ignore`, so the block would still be
 ///   compiled for every other target.
+/// - a token with other punctuation is dropped. It can be part of a comment
+///   (`(…)`), an attribute (`{…}`) or a quoted token, where rustdoc would not
+///   see an `ignore`, or have an escape that hides an `ignore-<target>`.
 /// - a bare `ignore` is then ensured. It is the only attribute that
 ///   reliably stops compilation: `no_run` still type-checks,
 ///   `should_panic` runs, and `compile_fail` merely inverts the verdict.
@@ -134,7 +164,10 @@ fn fence_info(info: &str) -> String {
     for tok in info.split([',', ' ', '\t']).filter(|t| !t.is_empty()) {
         if tok.starts_with("ignore-") {
             dropped_target_ignore = true;
-        } else {
+        } else if tok
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-+#.".contains(c))
+        {
             tokens.push(tok);
         }
     }
@@ -155,9 +188,32 @@ fn fence_info(info: &str) -> String {
     tokens.join(",")
 }
 
-/// An indented-code-block line: 4+ spaces or a tab (CommonMark).
+/// What ends a list marker: a bullet, or the delimiter after a number.
+const LIST_MARKERS: [char; 5] = ['-', '+', '*', '.', ')'];
+
+/// Where the code starts, if `line` opens a list item whose first content is a
+/// code block, which rustdoc would compile.
+fn list_item_code(line: &str) -> Option<usize> {
+    let mut text = line.trim_start();
+    loop {
+        let item = text
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .strip_prefix(LIST_MARKERS)?;
+        text = item.trim_start();
+        // Code starts five columns after the marker, and a tab spans up to four.
+        let gap = &item[..item.len() - text.len()];
+        if gap.is_empty() {
+            return None;
+        }
+        if gap.len() > 4 || gap.len() > 1 && gap.contains('\t') || fence_marker(text).is_some() {
+            return Some(line.len() - text.len());
+        }
+    }
+}
+
+/// An indented-code-block line: 4+ spaces, or a tab after fewer (CommonMark).
 fn is_indented(line: &str) -> bool {
-    line.starts_with("    ") || line.starts_with('\t')
+    line.starts_with("    ") || line.trim_start_matches(' ').starts_with('\t')
 }
 
 /// Remove one level of code-block indentation, but keep it on a line that
@@ -167,7 +223,7 @@ fn is_indented(line: &str) -> bool {
 fn strip_indent(line: &str) -> String {
     let stripped = line
         .strip_prefix("    ")
-        .or_else(|| line.strip_prefix('\t'))
+        .or_else(|| line.trim_start_matches(' ').strip_prefix('\t'))
         .unwrap_or(line);
     if stripped.trim_start().starts_with("```") {
         (*line).to_string()
@@ -189,6 +245,13 @@ struct Fence<'a> {
 }
 
 impl Fence<'_> {
+    /// The line that opens this fence at `column`, with an info string that
+    /// rustdoc does not compile.
+    fn opener(&self, column: usize) -> String {
+        let run = self.ch.to_string().repeat(self.len);
+        format!("{}{run}{}", " ".repeat(column), fence_info(self.info))
+    }
+
     /// Whether this marker closes `open` — same character, a run at least as
     /// long, and nothing but spaces or tabs after it (CommonMark).
     fn closes(&self, open: (char, usize)) -> bool {
@@ -588,21 +651,19 @@ mod tests {
     #[test]
     fn exotic_leading_whitespace_is_not_a_fence() {
         // Only spaces (0-3) may precede a fence marker. rustdoc reads an
-        // NBSP- or tab-prefixed run as prose, and so must we — otherwise we
-        // "close" a fence rustdoc never opened and leave the run it *does*
-        // treat as an opener (the trailing one here) unguarded.
-        for lead in ["\u{a0}", " \t"] {
-            let out = sanitize_comment(&format!("{lead}```\nlet x = 1;\n```"));
-            assert!(
-                out.starts_with(&format!("{lead}```\n")),
-                "opener-lookalike must stay prose: {out:?}"
-            );
-            assert!(
-                out.ends_with("```text\n```"),
-                "the run rustdoc treats as the real opener must be inerted \
-                 and closed: {out:?}"
-            );
-        }
+        // NBSP-prefixed run as prose, and so must we — otherwise we "close" a
+        // fence rustdoc never opened and leave the run it *does* treat as an
+        // opener (the trailing one here) unguarded.
+        let out = sanitize_comment("\u{a0}```\nlet x = 1;\n```");
+        assert!(
+            out.starts_with("\u{a0}```\n"),
+            "opener-lookalike must stay prose: {out:?}"
+        );
+        assert!(
+            out.ends_with("```text\n```"),
+            "the run rustdoc treats as the real opener must be inerted \
+             and closed: {out:?}"
+        );
     }
 
     #[test]
@@ -667,6 +728,39 @@ mod tests {
             sanitize_comment(input),
             "```text\nx = 1\n```\n```text\nnot rust\n```"
         );
+    }
+
+    #[test]
+    fn code_after_list_marker_becomes_prose() {
+        // rustdoc compiles a code block that a list item starts with.
+        assert_eq!(sanitize_comment("1.     x"), "1\\.     x");
+    }
+
+    #[test]
+    fn fence_after_list_marker_moves_to_next_line() {
+        assert_eq!(
+            sanitize_comment("- ```json\n  {}\n  ```\nb"),
+            "\\-\n  ```json,ignore\n  {}\n  ```\nb"
+        );
+    }
+
+    #[test]
+    fn dedented_line_stays_in_fence_of_list_item() {
+        // At its own column, `b` would end the list item and the fence.
+        assert_eq!(
+            sanitize_comment("- a\n  ```\nb\n```\nc"),
+            "- a\n  ```text\n  b\n  ```\nc"
+        );
+    }
+
+    #[test]
+    fn tab_after_spaces_indents_code() {
+        assert_eq!(sanitize_comment("  \tx"), "```text\nx\n```");
+    }
+
+    #[test]
+    fn carriage_return_ends_line() {
+        assert_eq!(sanitize_comment("a\r    x"), "a\n```text\nx\n```");
     }
 
     #[test]

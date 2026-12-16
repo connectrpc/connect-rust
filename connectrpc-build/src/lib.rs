@@ -374,6 +374,7 @@ impl Config {
     ///   something other than a byte count, `unlimited` or `max`
     /// - codegen fails (unsupported proto feature, or a method type absent
     ///   from the descriptor set — see [`Config::descriptor_set`])
+    /// - a package name is not a valid protobuf name
     /// - two services in one package, or two of their methods, would
     ///   generate the same Rust identifier (`XGet` and `X_Get`; `XGet.Foo`
     ///   and `X.GetFoo`) — rename one in the proto
@@ -451,6 +452,17 @@ impl Config {
                     &self.descriptor_source,
                 )
             })?;
+
+        // Package names become module names and file names.
+        for file in &fds.file {
+            let package = file.package.as_deref().unwrap_or_default();
+            if !package.is_empty() && !package.split('.').all(is_proto_identifier) {
+                bail!(
+                    "{:?}: package {package:?} is not a valid protobuf name",
+                    file.name.as_deref().unwrap_or_default()
+                );
+            }
+        }
 
         // 3. Generate.
         let generated = codegen::generate_files(&fds.file, &files_to_generate, &self.options)?;
@@ -693,6 +705,12 @@ fn proto_relative_names(files: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
+/// Whether `name` is an identifier by protoc's rule, `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_proto_identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// Build an `include!`-based module-tree file.
 ///
 /// Given `[("my.pkg.thing.rs", "my.pkg"), ...]`, produce nested
@@ -728,11 +746,12 @@ fn generate_include_file(entries: &[(String, String)], relative: bool) -> String
         let indent = "    ".repeat(depth);
         for f in &node.files {
             if relative {
-                writeln!(out, r#"{indent}include!("{f}");"#).unwrap();
+                writeln!(out, "{indent}include!({f:?});").unwrap();
             } else {
+                let path = format!("/{f}");
                 writeln!(
                     out,
-                    r#"{indent}include!(concat!(env!("OUT_DIR"), "/{f}"));"#
+                    r#"{indent}include!(concat!(env!("OUT_DIR"), {path:?}));"#
                 )
                 .unwrap();
             }
@@ -849,6 +868,39 @@ mod tests {
         let out = generate_include_file(&entries, false);
         assert!(out.contains("pub mod r#type {"), "expected r#type: {out}");
         assert!(out.contains("pub mod r#match {"), "expected r#match: {out}");
+    }
+
+    #[test]
+    fn include_file_escapes_file_names() {
+        let entries = vec![("a\"b.rs".into(), String::new())];
+        let out = generate_include_file(&entries, true);
+        assert!(out.contains(r#"include!("a\"b.rs");"#), "{out}");
+        let out = generate_include_file(&entries, false);
+        assert!(out.contains(r#"env!("OUT_DIR"), "/a\"b.rs"));"#), "{out}");
+    }
+
+    #[test]
+    fn compile_with_invalid_package_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = FileDescriptorSet {
+            file: vec![buffa_codegen::generated::descriptor::FileDescriptorProto {
+                name: Some("a.proto".into()),
+                package: Some("../escaped".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let set_path = dir.path().join("set.bin");
+        std::fs::write(&set_path, set.encode_to_vec()).unwrap();
+        let out_dir = dir.path().join("out");
+        let err = Config::new()
+            .descriptor_set(set_path)
+            .files(&["a.proto"])
+            .out_dir(&out_dir)
+            .compile()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("../escaped"), "{err:#}");
+        assert!(!out_dir.exists(), "wrote files before the error");
     }
 
     #[test]
