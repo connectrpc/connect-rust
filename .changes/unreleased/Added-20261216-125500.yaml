@@ -1,0 +1,7 @@
+kind: Added
+body: |-
+    **Add `google.api` types and annotations to `connectrpc-types`.**
+    Vendors `google/api/{annotations,field_behavior,field_info,http,resource}.proto`
+    and exposes the generated messages, enums, and extension constants under
+    `connectrpc_types::google::api`.
+time: 2026-12-16T12:55:00.000000000+00:00
