@@ -171,6 +171,7 @@ impl<S, Req> ClientRequestStream<Req> for S where S: Stream<Item = Req> + Send +
 use crate::codec::CodecFormat;
 use crate::codec::content_type;
 use crate::codec::encode_json;
+use crate::codec::has_unsupported_charset;
 use crate::codec::header as connect_header;
 use crate::compression::CompressionPolicy;
 use crate::compression::CompressionRegistry;
@@ -253,6 +254,14 @@ const RESPONSE_BUFFER_TRAILER_SLACK: usize = 64 * 1024;
 /// [`RESPONSE_BUFFER_TRAILER_SLACK`], which only sizes the unary buffer.
 const MAX_GRPC_WEB_TRAILER_SIZE: usize = 1024 * 1024;
 
+/// The trailers of a gRPC Trailers-Only reply: its one header block, less
+/// `content-type` (as in connect-go).
+fn trailers_only_metadata(headers: &http::HeaderMap) -> http::HeaderMap {
+    let mut trailers = headers.clone();
+    trailers.remove(http::header::CONTENT_TYPE);
+    trailers
+}
+
 /// The envelope assembler for a streaming response body.
 fn response_assembler(protocol: Protocol, max_message_size: usize) -> EnvelopeAssembler {
     let assembler = EnvelopeAssembler::new(max_message_size);
@@ -330,6 +339,10 @@ pub trait ClientTransport: Clone + Send + Sync + 'static {
     /// original retained as the [source](ConnectError::with_source); a
     /// transport that builds its own `ConnectError` for such a failure can
     /// use [`ConnectError::unavailable_from_transport`] to match.
+    ///
+    /// One exception: an `unavailable` error that arrives after the call's
+    /// deadline has passed is surfaced as `deadline_exceeded`, with the
+    /// `unavailable` error as its source.
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Send an HTTP request and receive a response.
@@ -1857,6 +1870,26 @@ fn deadline_elapsed(deadline: Option<std::time::Instant>) -> bool {
     deadline.is_some_and(|d| std::time::Instant::now() >= d)
 }
 
+/// As [`map_transport_send_error`], but a transport fault (`unavailable`)
+/// after the deadline has passed is `deadline_exceeded`: a server enforcing
+/// the same deadline resets the stream, and that can beat the local timer.
+fn classify_send_error<E>(
+    err: E,
+    context: &str,
+    deadline: Option<std::time::Instant>,
+) -> ConnectError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let err = map_transport_send_error(err, context);
+    if err.code != ErrorCode::Unavailable || !deadline_elapsed(deadline) {
+        return err;
+    }
+    let cause = err.message.as_deref().unwrap_or(context);
+    ConnectError::deadline_exceeded(format!("deadline elapsed before a response: {cause}"))
+        .with_source(err)
+}
+
 /// Classify a transport error that surfaced while reading a response body.
 ///
 /// A server enforcing the same deadline aborts the RPC independently, so its
@@ -2204,7 +2237,7 @@ where
         let response = transport
             .send(http_request)
             .await
-            .map_err(|e| map_transport_send_error(e, "request failed"))?;
+            .map_err(|e| classify_send_error(e, "request failed", deadline))?;
 
         match config.protocol {
             Protocol::Connect => {
@@ -2349,7 +2382,7 @@ where
         let response = transport
             .send(http_request)
             .await
-            .map_err(|e| map_transport_send_error(e, "GET request failed"))?;
+            .map_err(|e| classify_send_error(e, "GET request failed", deadline))?;
 
         // Response format is identical to POST unary Connect.
         parse_connect_unary_response(response, config, &options, deadline).await
@@ -2880,7 +2913,7 @@ where
 /// ignored, and the match is exact and case-sensitive after they are
 /// stripped (as in connect-go and the gRPC validator), so
 /// `application/protobuf` is `unknown` rather than a prefix match for
-/// `application/proto`.
+/// `application/proto`. A JSON reply in a non-UTF-8 `charset` is `internal`.
 ///
 /// A missing header is accepted, the same policy as the gRPC validator and
 /// the unary Connect path. connect-go rejects an absent header as `unknown`,
@@ -2907,7 +2940,9 @@ fn validate_connect_response_content_type(
         .map_or(ct, |(media_type, _params)| media_type)
         .trim();
     let expected = Protocol::Connect.response_content_type(codec_format, is_streaming);
-    if ct_normalized == expected {
+    // Protobuf JSON is always UTF-8.
+    let charset_supported = codec_format != CodecFormat::Json || !has_unsupported_charset(ct);
+    if ct_normalized == expected && charset_supported {
         return Ok(());
     }
 
@@ -3344,7 +3379,11 @@ where
     /// cut the stream (matches grpc-go / connect-go RST_STREAM CANCEL
     /// handling); with trailers present it's `unknown`, without any it's
     /// `internal` — each matching grpc-go.
-    fn classify_grpc_end(&self, trailers: Option<http::HeaderMap>) -> StreamEnd {
+    ///
+    /// A Trailers-Only OK end reports its [`trailers_only_metadata`].
+    ///
+    /// With an OK status, a body cut inside an envelope is `internal`.
+    fn classify_grpc_end(&self, mut trailers: Option<http::HeaderMap>) -> StreamEnd {
         debug_assert!(
             matches!(self.protocol, Protocol::Grpc | Protocol::GrpcWeb),
             "Connect ends classify in process_end_stream / the missing-END_STREAM arm"
@@ -3356,9 +3395,17 @@ where
             None => {
                 let has_status = |h: &http::HeaderMap| h.contains_key("grpc-status");
                 let trailers_only = !self.saw_body_data;
-                if trailers.as_ref().is_some_and(has_status)
-                    || (trailers_only && has_status(&self.headers))
-                {
+                let status_arrived = trailers.as_ref().is_some_and(has_status)
+                    || (trailers_only && has_status(&self.headers));
+                if status_arrived && self.assembler.has_partial() {
+                    // The body was cut inside an envelope.
+                    Err(ConnectError::internal(
+                        "response ended with an incomplete envelope",
+                    ))
+                } else if status_arrived {
+                    if trailers.is_none() {
+                        trailers = Some(trailers_only_metadata(&self.headers));
+                    }
                     Ok(())
                 } else if deadline_elapsed(self.deadline) {
                     Err(ConnectError::deadline_exceeded("request timeout"))
@@ -3380,6 +3427,9 @@ where
     /// Only populated after [`message()`](Self::message) reports the end of
     /// the stream, and only when termination metadata was received — for
     /// both the `Ok(None)` and `Err` ends.
+    ///
+    /// For a gRPC or gRPC-Web Trailers-Only reply this is the response header
+    /// block, less `content-type`.
     #[must_use]
     pub fn trailers(&self) -> Option<&http::HeaderMap> {
         self.end.as_ref().and_then(|e| e.trailers.as_ref())
@@ -3588,7 +3638,7 @@ where
         let response = transport
             .send(http_request)
             .await
-            .map_err(|e| map_transport_send_error(e, "request failed"))?;
+            .map_err(|e| classify_send_error(e, "request failed", deadline))?;
 
         make_server_stream(
             response,
@@ -3970,6 +4020,8 @@ impl<Req> std::fmt::Debug for BidiSendHalf<Req> {
 pub struct BidiRecvHalf<B, RespView> {
     // State machine: AwaitingHeaders -> Constructing -> Ready or Failed
     recv: RecvState<B, RespView>,
+    /// The trailers of a Trailers-Only error, which never builds a stream.
+    failed_trailers: Option<http::HeaderMap>,
     /// Config snapshot for constructing ServerStream when headers arrive.
     /// Captured by value (not &) because the stream outlives call_bidi_stream.
     stream_config: StreamConfig,
@@ -4186,6 +4238,10 @@ where
                     match result {
                         Ok(stream) => self.recv = RecvState::Ready(stream),
                         Err(e) => {
+                            let headers = e.response_headers();
+                            if headers.contains_key("grpc-status") {
+                                self.failed_trailers = Some(trailers_only_metadata(headers));
+                            }
                             self.recv = RecvState::Failed(e.clone());
                             return Err(e);
                         }
@@ -4199,21 +4255,28 @@ where
 
     /// Response headers. `None` until the first [`message()`](Self::message)
     /// call completes response initialization (a cancelled first `message()`
-    /// can leave this `None` even after the HEADERS frame arrived).
+    /// can leave this `None` even after the HEADERS frame arrived). After a
+    /// failed response, the headers its error carries, if any.
     #[must_use]
     pub fn headers(&self) -> Option<&http::HeaderMap> {
         match &self.recv {
             RecvState::Ready(s) => Some(s.headers()),
+            // A failed response's headers ride on its error.
+            RecvState::Failed(e) if !e.response_headers().is_empty() => Some(e.response_headers()),
             _ => None,
         }
     }
 
     /// Trailing metadata. Only populated after [`message()`](Self::message)
     /// reports the end of the stream (`Ok(None)` or the terminal `Err`).
+    ///
+    /// For a gRPC or gRPC-Web Trailers-Only reply, OK or an error, this is
+    /// the response header block, less `content-type`.
     #[must_use]
     pub fn trailers(&self) -> Option<&http::HeaderMap> {
         match &self.recv {
             RecvState::Ready(s) => s.trailers(),
+            RecvState::Failed(_) => self.failed_trailers.as_ref(),
             _ => None,
         }
     }
@@ -4434,7 +4497,7 @@ where
     let response_task = tokio::spawn(async move {
         response_fut
             .await
-            .map_err(|e| map_transport_send_error(e, "request failed"))
+            .map_err(|e| classify_send_error(e, "request failed", deadline))
     });
 
     Ok(BidiStream {
@@ -4447,6 +4510,7 @@ where
         },
         recv: BidiRecvHalf {
             recv: RecvState::AwaitingHeaders(response_task),
+            failed_trailers: None,
             stream_config: StreamConfig {
                 protocol: config.protocol,
                 codec_format: config.codec_format,
@@ -4586,7 +4650,7 @@ where
         let response = transport
             .send(http_request)
             .await
-            .map_err(|e| map_transport_send_error(e, "request failed"))?;
+            .map_err(|e| classify_send_error(e, "request failed", deadline))?;
 
         // For gRPC, the response is envelope-framed like a unary gRPC response
         // (single data envelope + trailers). Reuse parse_grpc_unary_response.
@@ -5565,6 +5629,56 @@ mod tests {
         }
     }
 
+    /// A JSON reply must be UTF-8; a proto reply ignores the charset.
+    #[test]
+    fn connect_json_response_charset_must_be_utf8() {
+        let classify = |content_type: &str, codec_format, is_streaming| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_str(content_type).unwrap(),
+            );
+            validate_connect_response_content_type(&headers, codec_format, is_streaming)
+                .map_err(|err| err.code)
+        };
+
+        for (content_type, is_streaming) in [
+            ("application/json; charset=UTF-8", false),
+            ("application/json; charset=\"utf-8\"", false),
+            ("application/json; foo=bar; charset=utf-8", false),
+            ("application/connect+json; charset=utf-8; foo=bar", true),
+        ] {
+            assert_eq!(
+                classify(content_type, CodecFormat::Json, is_streaming),
+                Ok(()),
+                "{content_type}"
+            );
+        }
+        for (content_type, is_streaming) in [
+            ("application/json; charset=iso-8859-1", false),
+            ("application/json; foo=bar; charset=iso-8859-1", false),
+            ("application/connect+json; charset=iso-8859-1", true),
+            (
+                "application/connect+json; foo=bar; charset=iso-8859-1",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                classify(content_type, CodecFormat::Json, is_streaming),
+                Err(ErrorCode::Internal),
+                "{content_type}"
+            );
+        }
+        assert_eq!(
+            classify(
+                "application/proto; charset=iso-8859-1",
+                CodecFormat::Proto,
+                false
+            ),
+            Ok(())
+        );
+    }
+
     /// The unary Connect path shares the streaming classifier, so its rules
     /// are pinned here in one place: the other codec's unary type is
     /// `internal`, a streaming type or a prefix superstring of the expected
@@ -6532,6 +6646,7 @@ mod tests {
             },
             recv: BidiRecvHalf {
                 recv: RecvState::AwaitingHeaders(response_task),
+                failed_trailers: None,
                 stream_config: StreamConfig {
                     element_memory_limit: None,
                     protocol: Protocol::Connect,
@@ -7692,6 +7807,48 @@ mod tests {
         assert!(stream.trailers().is_some());
     }
 
+    /// A body cut inside an envelope is `internal` even with `grpc-status: 0`.
+    #[tokio::test]
+    async fn grpc_ok_trailers_after_truncated_frame_is_internal() {
+        use buffa_types::google::protobuf::__buffa::view::StringValueView;
+        use http_body::Frame;
+        use http_body_util::StreamBody;
+
+        // One complete message, then a cut payload or a cut prefix.
+        let complete: &[u8] = &[0, 0, 0, 0, 0];
+        for tail in [&[0u8, 0, 0, 0, 10, 1, 2, 3][..], &[0u8, 0, 0][..]] {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", "0".parse().unwrap());
+            let frames: Vec<Result<Frame<Bytes>, std::convert::Infallible>> = vec![
+                Ok(Frame::data(Bytes::from([complete, tail].concat()))),
+                Ok(Frame::trailers(trailers)),
+            ];
+            let body = StreamBody::new(futures::stream::iter(frames));
+
+            let mut stream: ServerStream<_, StringValueView<'static>> = ServerStream {
+                element_memory_limit: None,
+                headers: http::HeaderMap::new(),
+                body,
+                frame: Bytes::new(),
+                assembler: EnvelopeAssembler::new(1024),
+                encoding: None,
+                compression: CompressionRegistry::new(),
+                codec_format: CodecFormat::Proto,
+                protocol: Protocol::Grpc,
+                max_message_size: 1024,
+                deadline: None,
+                end: None,
+                saw_body_data: false,
+                _phantom: PhantomData,
+            };
+
+            assert!(stream.message().await.unwrap().is_some());
+            let err = stream.message().await.expect_err("truncation must fail");
+            assert_eq!(err.code, ErrorCode::Internal);
+            assert!(stream.trailers().is_some());
+        }
+    }
+
     /// gRPC EOF with no trailers at all is a protocol violation — it must
     /// not read as a clean end (it is indistinguishable from a mid-stream
     /// cut; grpc-go errors here too).
@@ -7808,6 +7965,80 @@ mod tests {
         assert!(stream.error().is_none());
         // Stays clean on re-poll, too.
         assert!(stream.message().await.unwrap().is_none());
+    }
+
+    /// A Trailers-Only OK reply's header block, less `content-type`, is its
+    /// trailers too.
+    #[tokio::test]
+    async fn grpc_web_trailers_only_ok_surfaces_headers_as_trailers() {
+        use buffa_types::google::protobuf::__buffa::view::StringValueView;
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert("content-type", "application/grpc-web".parse().unwrap());
+        headers.insert("grpc-status", "0".parse().unwrap());
+        headers.insert("x-custom-trailer", "bing".parse().unwrap());
+        let mut stream: ServerStream<_, StringValueView<'static>> = ServerStream {
+            element_memory_limit: None,
+            headers,
+            body: Full::new(Bytes::new()),
+            frame: Bytes::new(),
+            assembler: EnvelopeAssembler::new(1024),
+            encoding: None,
+            compression: CompressionRegistry::new(),
+            codec_format: CodecFormat::Proto,
+            protocol: Protocol::GrpcWeb,
+            max_message_size: 1024,
+            deadline: None,
+            end: None,
+            saw_body_data: false,
+            _phantom: PhantomData,
+        };
+
+        assert!(stream.message().await.unwrap().is_none());
+        let trailers = stream
+            .trailers()
+            .expect("trailers-only headers are trailers");
+        assert_eq!(trailers.get("x-custom-trailer").unwrap(), "bing");
+        assert!(!trailers.contains_key("content-type"));
+        assert_eq!(stream.headers().get("x-custom-trailer").unwrap(), "bing");
+    }
+
+    /// A Trailers-Only error keeps its headers and trailers on a bidi call.
+    #[tokio::test]
+    async fn bidi_trailers_only_error_keeps_headers_and_trailers() {
+        use buffa_types::google::protobuf::StringValue;
+
+        let response_task = tokio::spawn(async {
+            Ok::<_, ConnectError>(
+                Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header("content-type", "application/grpc-web+proto")
+                    .header("grpc-status", "16")
+                    .header("grpc-message", "unauthenticated")
+                    .header("x-custom-header", "foo")
+                    .header("x-custom-trailer", "bing")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+        });
+        let mut stream = bidi_stream_with_response_task(response_task, None);
+        stream.recv.stream_config.protocol = Protocol::GrpcWeb;
+
+        let err = stream
+            .message::<StringValue>()
+            .await
+            .expect_err("trailers-only error status must surface");
+        assert_eq!(err.code, ErrorCode::Unauthenticated);
+        assert_eq!(
+            stream.headers().unwrap().get("x-custom-header").unwrap(),
+            "foo"
+        );
+        // The header block, less `content-type`.
+        let trailers = stream.trailers().unwrap();
+        assert_eq!(trailers.get("x-custom-trailer").unwrap(), "bing");
+        assert_eq!(trailers.get("grpc-status").unwrap(), "16");
+        assert!(!trailers.contains_key("content-type"));
+        assert!(stream.headers().unwrap().contains_key("content-type"));
     }
 
     /// Trailers that arrive without any `grpc-status` are as broken as no
@@ -10535,6 +10766,59 @@ mod tests {
             source.downcast_ref::<ConnectError>().map(|e| e.code),
             Some(ErrorCode::Internal)
         );
+    }
+
+    /// A transport fault after the deadline is `deadline_exceeded`; before
+    /// it, or with another code, the error is unchanged.
+    #[test]
+    fn a_send_failure_after_the_deadline_is_deadline_exceeded() {
+        let reset = || std::io::Error::other("stream reset");
+        let now = std::time::Instant::now();
+        let elapsed = Some(now - Duration::from_millis(1));
+        let pending = Some(now + Duration::from_secs(60));
+
+        let err = classify_send_error(reset(), "request failed", elapsed);
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+        let message = err.message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("request failed: stream reset"),
+            "{message}"
+        );
+        let source = std::error::Error::source(&err).expect("send error must stay attached");
+        assert_eq!(
+            source.downcast_ref::<ConnectError>().map(|e| e.code),
+            Some(ErrorCode::Unavailable)
+        );
+
+        for deadline in [pending, None] {
+            let err = classify_send_error(reset(), "request failed", deadline);
+            assert_eq!(err.code, ErrorCode::Unavailable);
+        }
+
+        let classified = ConnectError::permission_denied("no");
+        let err = classify_send_error(classified, "request failed", elapsed);
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+    }
+
+    /// The same rule on a bidi call whose response never starts.
+    #[tokio::test]
+    async fn bidi_send_failure_after_the_deadline_is_deadline_exceeded() {
+        use buffa_types::google::protobuf::StringValue;
+
+        let deadline = Some(std::time::Instant::now() - Duration::from_millis(1));
+        let response_task = tokio::spawn(async move {
+            Err::<Response<Full<Bytes>>, _>(classify_send_error(
+                std::io::Error::other("stream reset"),
+                "request failed",
+                deadline,
+            ))
+        });
+        // Let the task finish before `message()` polls it.
+        tokio::task::yield_now().await;
+        let mut stream = bidi_stream_with_response_task(response_task, deadline);
+        let err = stream.message::<StringValue>().await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+        assert!(std::error::Error::source(&err).is_some(), "{err:?}");
     }
 
     /// The contrast with the test above: a `deadline_exceeded` that the local

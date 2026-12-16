@@ -494,6 +494,12 @@ pub struct FeaturesView<'a> {
     ///
     /// Field 12: `supports_message_receive_limit`
     pub supports_message_receive_limit: ::core::option::Option<bool>,
+    /// Whether WebSocket streaming is supported for the Connect protocol.
+    /// If absent, false is assumed. This should not be set unless the
+    /// Connect protocol and HTTP/1.1 are supported.
+    ///
+    /// Field 13: `supports_websocket`
+    pub supports_websocket: ::core::option::Option<bool>,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for FeaturesView<'a> {
@@ -580,6 +586,13 @@ impl<'a> ::buffa::MessageView<'a> for FeaturesView<'a> {
                 view.supports_message_receive_limit = Some(
                     ::buffa::types::decode_bool(&mut cur)?,
                 );
+            }
+            13u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.supports_websocket = Some(::buffa::types::decode_bool(&mut cur)?);
             }
             1u32 => {
                 if tag.wire_type() == ::buffa::encoding::WireType::LengthDelimited {
@@ -761,6 +774,7 @@ impl<'a> ::buffa::MessageView<'a> for FeaturesView<'a> {
                 .supports_half_duplex_bidi_over_http1,
             supports_connect_get: self.supports_connect_get,
             supports_message_receive_limit: self.supports_message_receive_limit,
+            supports_websocket: self.supports_websocket,
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -831,6 +845,9 @@ impl<'a> ::buffa::ViewEncode<'a> for FeaturesView<'a> {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
         if self.supports_message_receive_limit.is_some() {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if self.supports_websocket.is_some() {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -920,6 +937,9 @@ impl<'a> ::buffa::ViewEncode<'a> for FeaturesView<'a> {
         if let Some(v) = self.supports_message_receive_limit {
             ::buffa::types::put_bool_field(12u32, v, buf);
         }
+        if let Some(v) = self.supports_websocket {
+            ::buffa::types::put_bool_field(13u32, v, buf);
+        }
         self.__buffa_unknown_fields.write_to(buf);
     }
 }
@@ -998,6 +1018,9 @@ impl<'__a> ::serde::Serialize for FeaturesView<'__a> {
         }
         if let ::core::option::Option::Some(__v) = self.supports_message_receive_limit {
             __map.serialize_entry("supportsMessageReceiveLimit", &__v)?;
+        }
+        if let ::core::option::Option::Some(__v) = self.supports_websocket {
+            __map.serialize_entry("supportsWebsocket", &__v)?;
         }
         __map.end()
     }
@@ -1198,6 +1221,15 @@ impl FeaturesOwnedView {
     pub fn supports_message_receive_limit(&self) -> ::core::option::Option<bool> {
         self.0.reborrow().supports_message_receive_limit
     }
+    /// Whether WebSocket streaming is supported for the Connect protocol.
+    /// If absent, false is assumed. This should not be set unless the
+    /// Connect protocol and HTTP/1.1 are supported.
+    ///
+    /// Field 13: `supports_websocket`
+    #[must_use]
+    pub fn supports_websocket(&self) -> ::core::option::Option<bool> {
+        self.0.reborrow().supports_websocket
+    }
 }
 impl ::core::convert::From<::buffa::OwnedView<FeaturesView<'static>>>
 for FeaturesOwnedView {
@@ -1276,6 +1308,11 @@ pub struct ConfigCaseView<'a> {
     ///
     /// Field 8: `use_message_receive_limit`
     pub use_message_receive_limit: ::core::option::Option<bool>,
+    /// If absent, indicates cases that do not use WebSocket but also
+    /// cases that use WebSocket if features indicate it is supported.
+    ///
+    /// Field 9: `use_websocket`
+    pub use_websocket: ::core::option::Option<bool>,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for ConfigCaseView<'a> {
@@ -1376,6 +1413,13 @@ impl<'a> ::buffa::MessageView<'a> for ConfigCaseView<'a> {
                     ::buffa::types::decode_bool(&mut cur)?,
                 );
             }
+            9u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.use_websocket = Some(::buffa::types::decode_bool(&mut cur)?);
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -1406,6 +1450,7 @@ impl<'a> ::buffa::MessageView<'a> for ConfigCaseView<'a> {
             use_tls: self.use_tls,
             use_tls_client_certs: self.use_tls_client_certs,
             use_message_receive_limit: self.use_message_receive_limit,
+            use_websocket: self.use_websocket,
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -1454,6 +1499,9 @@ impl<'a> ::buffa::ViewEncode<'a> for ConfigCaseView<'a> {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
         if self.use_message_receive_limit.is_some() {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if self.use_websocket.is_some() {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -1506,6 +1554,9 @@ impl<'a> ::buffa::ViewEncode<'a> for ConfigCaseView<'a> {
         if let Some(v) = self.use_message_receive_limit {
             ::buffa::types::put_bool_field(8u32, v, buf);
         }
+        if let Some(v) = self.use_websocket {
+            ::buffa::types::put_bool_field(9u32, v, buf);
+        }
         self.__buffa_unknown_fields.write_to(buf);
     }
 }
@@ -1550,6 +1601,9 @@ impl<'__a> ::serde::Serialize for ConfigCaseView<'__a> {
         }
         if let ::core::option::Option::Some(__v) = self.use_message_receive_limit {
             __map.serialize_entry("useMessageReceiveLimit", &__v)?;
+        }
+        if let ::core::option::Option::Some(__v) = self.use_websocket {
+            __map.serialize_entry("useWebsocket", &__v)?;
         }
         __map.end()
     }
@@ -1701,6 +1755,14 @@ impl ConfigCaseOwnedView {
     #[must_use]
     pub fn use_message_receive_limit(&self) -> ::core::option::Option<bool> {
         self.0.reborrow().use_message_receive_limit
+    }
+    /// If absent, indicates cases that do not use WebSocket but also
+    /// cases that use WebSocket if features indicate it is supported.
+    ///
+    /// Field 9: `use_websocket`
+    #[must_use]
+    pub fn use_websocket(&self) -> ::core::option::Option<bool> {
+        self.0.reborrow().use_websocket
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<ConfigCaseView<'static>>>
