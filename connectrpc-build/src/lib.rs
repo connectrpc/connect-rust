@@ -223,11 +223,12 @@ impl Config {
     /// them itself — without this, its handlers must return owned messages
     /// or `PreEncoded::from_view` for these types instead of views.
     ///
-    /// Note that `connectrpc-build` drives the **unified** generation path,
-    /// which ignores `extern_paths` — the consuming service crates of the
-    /// split must be generated through the `protoc-gen-connect-rust` buf
-    /// plugin with `extern_path=<pkg>=::this_crate::...` so their stubs
-    /// reference this crate's types. Mirrors the plugin's
+    /// In the consuming service crate, pass [`CodeGenConfig::extern_paths`]
+    /// through [`Config::buffa_config`] to reference the shared types.
+    /// Keep their protos available as imports but omit them from
+    /// [`Config::files`] to avoid generating them again.
+    ///
+    /// This setting mirrors the plugin's
     /// `encodable_impls=all_messages` option; see
     /// [`connectrpc_codegen::codegen::Options::encodable_impls`].
     #[must_use]
@@ -1198,6 +1199,27 @@ service NoteService {
                 "expected bare-file-name error for {name:?}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn unified_generation_maps_an_imported_field_to_an_external_type() {
+        let out = tempfile::tempdir().unwrap();
+        let mut buffa = CodeGenConfig::default();
+        buffa
+            .extern_paths
+            .push((".fixture.v1.Inner".into(), "::shared::Inner".into()));
+
+        Config::new()
+            .buffa_config(buffa)
+            .generate_json(true)
+            .descriptor_set("tests/fixtures/imports.fds.bin")
+            .files(&["uses_dep.proto"])
+            .out_dir(out.path())
+            .compile()
+            .unwrap();
+
+        let message = std::fs::read_to_string(out.path().join("uses_dep.rs")).unwrap();
+        assert!(message.contains("::shared::Inner"), "{message}");
     }
 
     /// End-to-end: precompiled descriptor set → generated Rust in a tempdir.
