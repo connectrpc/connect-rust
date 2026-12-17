@@ -54,10 +54,10 @@ pub struct Options {
     /// `generate_json` (the Connect protocol's JSON codec needs it; buffa's
     /// own default is `false`).
     ///
-    /// `buffa.extern_paths` is used by [`generate_services`] to bake
-    /// absolute paths into service stubs (set a `(".", "crate::proto")`
-    /// catch-all so every type resolves); it is ignored by
-    /// [`generate_files`] (the unified `super::`-relative path).
+    /// [`generate_files`] uses `buffa.extern_paths` for references in both
+    /// messages and service stubs. Unmapped local types use relative paths.
+    /// [`generate_services`] requires mappings for all service types (a
+    /// `(".", "crate::proto")` catch-all covers the whole module tree).
     ///
     /// Every `extern_path` target must be buffa-generated code from
     /// buffa ≥ 0.9.0 with views enabled (and, if the crate feature-gates
@@ -263,9 +263,11 @@ fn emit_service_files(
 /// `<dotted.pkg>.rs` `PackageMod` per package, mirroring how buffa
 /// inlines its own ancillary content under that mode.
 ///
-/// This is the **unified** path: service stubs reference message types via
-/// `super::`-relative paths, so both must live in the same module tree.
-/// [`CodeGenConfig::extern_paths`] is ignored.
+/// On this **unified** path, [`CodeGenConfig::extern_paths`] redirects
+/// references to mapped types. It does not suppress declarations in files
+/// listed in `file_to_generate`. To reuse another crate's messages, include
+/// their descriptors in `proto_file` but leave their files out of
+/// `file_to_generate`.
 ///
 /// # Errors
 ///
@@ -3671,7 +3673,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_package_types_use_relative_paths() {
+    fn cross_package_types_use_relative_paths_unless_mapped() {
         // Service in example.v1 references types from common.v1.
         // Must emit a super::-relative path matching buffa's module
         // layout, not bare `Shared` (which would fail to compile).
@@ -3690,7 +3692,8 @@ mod tests {
             ".example.v1.Out",
             &["Out"],
         );
-        let code = gen_service(&[common, svc], 1, &[], false).unwrap();
+        let files = [common, svc];
+        let code = gen_service(&files, 1, &[], false).unwrap();
 
         // example.v1 -> super::super -> common::v1::Shared
         // (token stream stringifies `::` with spaces, so match loosely)
@@ -3701,6 +3704,24 @@ mod tests {
         assert!(
             code.contains("super :: super :: common :: v1 :: __buffa :: view :: SharedView"),
             "cross-package view path not emitted: {code}"
+        );
+
+        // Generate only the service proto. The imported package lives in another crate.
+        let mut options = Options::default();
+        options
+            .buffa
+            .extern_paths
+            .push((".common.v1".into(), "::shared".into()));
+        let generated = generate_files(&files, &["ping.proto".into()], &options).unwrap();
+        let stubs = generated
+            .iter()
+            .find(|f| f.kind == GeneratedFileKind::Companion)
+            .unwrap();
+        assert!(stubs.content.contains("::shared::Shared"));
+        assert!(
+            stubs
+                .content
+                .contains("::shared::__buffa::view::SharedView")
         );
     }
 

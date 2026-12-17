@@ -1,0 +1,5 @@
+kind: Fixed
+body: |-
+    Document how to use `extern_paths` with `connectrpc-build` to reference
+    shared message types without generating them again.
+time: 2026-12-17T17:15:25.585128700+00:00

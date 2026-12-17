@@ -159,9 +159,33 @@
 //!
 //! The imported `.proto` files still have to be on the compiler's include
 //! path: depend on `buf.build/googleapis/googleapis` in `buf.yaml`, or vendor
-//! googleapis' `google/rpc/*.proto`. `connectrpc-build` does not support
-//! this mapping: its unified generation path ignores `extern_path`, so
-//! schemas that embed these types need the plugin route.
+//! googleapis' `google/rpc/*.proto`.
+//!
+//! With `connectrpc-build`, set the same mapping in `build.rs`. For example,
+//! if `proto/batch.proto` imports `google/rpc/status.proto` from `proto/`,
+//! keep this crate's default features enabled and generate only the batch
+//! file. The mapping redirects references to [`google::rpc::Status`] but
+//! does not suppress local declarations. Listing the imported file in
+//! `files` too can make the generator implement an external trait for an
+//! external type, violating Rust's orphan rules.
+//!
+//! ```rust,ignore
+//! fn main() {
+//!     let mut buffa = connectrpc_build::CodeGenConfig::default();
+//!     buffa.extern_paths.push((
+//!         ".google.rpc".into(),
+//!         "::connectrpc_types::google::rpc".into(),
+//!     ));
+//!     connectrpc_build::Config::new()
+//!         .buffa_config(buffa)
+//!         .generate_json(true)
+//!         .files(&["proto/batch.proto"])
+//!         .includes(&["proto/"])
+//!         .include_file("_connectrpc.rs")
+//!         .compile()
+//!         .unwrap();
+//! }
+//! ```
 //!
 //! # JSON and `Any`
 //!
