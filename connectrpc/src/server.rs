@@ -5592,19 +5592,34 @@ mod tests {
         body
     }
 
-    /// Read a chunked HTTP/1.1 response through its final chunk.
-    async fn read_chunked_response(stream: &mut tokio::net::TcpStream) -> String {
+    /// Read the whole HTTP/1.1 response without waiting for the connection to close.
+    async fn read_upload_response(stream: &mut tokio::net::TcpStream) -> String {
         let mut resp = Vec::new();
         let mut buf = [0; 1024];
-        while !resp.ends_with(b"0\r\n\r\n") {
+        loop {
             let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
                 .await
                 .expect("response did not arrive")
                 .unwrap();
             assert!(read > 0, "connection closed before full response arrived");
             resp.extend_from_slice(&buf[..read]);
+            if let Some(head_end) = resp.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&resp[..head_end]).unwrap();
+                let content_length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, value)| value.trim().parse::<usize>().unwrap());
+                let body = &resp[head_end + 4..];
+                let complete = match content_length {
+                    Some(len) => body.len() == len,
+                    None => body.ends_with(b"0\r\n\r\n"),
+                };
+                if complete {
+                    return String::from_utf8_lossy(&resp).into_owned();
+                }
+            }
         }
-        String::from_utf8_lossy(&resp).into_owned()
     }
 
     /// Serve [`refusing_upload_router`] and connect to it over raw TCP.
@@ -5627,7 +5642,7 @@ mod tests {
         let body = upload_body();
         stream.write_all(&upload_head()).await.unwrap();
         stream.write_all(&body[..10]).await.unwrap();
-        let first = read_chunked_response(&mut stream).await;
+        let first = read_upload_response(&mut stream).await;
         assert!(first.starts_with("HTTP/1.1 200"), "{first}");
         assert!(first.contains("permission_denied"), "{first}");
 
@@ -5636,7 +5651,7 @@ mod tests {
         stream.write_all(&body[10..]).await.unwrap();
         stream.write_all(&upload_head()).await.unwrap();
         stream.write_all(&body).await.unwrap();
-        let second = read_chunked_response(&mut stream).await;
+        let second = read_upload_response(&mut stream).await;
         assert!(second.starts_with("HTTP/1.1 200"), "{second}");
 
         drop(stream);
@@ -5656,7 +5671,7 @@ mod tests {
         let started = Instant::now();
         stream.write_all(&upload_head()).await.unwrap();
         stream.write_all(&upload_body()[..10]).await.unwrap();
-        let first = read_chunked_response(&mut stream).await;
+        let first = read_upload_response(&mut stream).await;
         assert!(first.starts_with("HTTP/1.1 200"), "{first}");
 
         let mut buf = [0; 16];
