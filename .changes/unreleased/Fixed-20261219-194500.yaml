@@ -1,0 +1,8 @@
+kind: Fixed
+body: |
+    Connect unary responses over HTTP/2 now finish on the payload frame, or on
+    the response headers if the payload is empty. This avoids a spurious empty
+    DATA frame and prevents small unary responses from exhausting the client's
+    HTTP/2 DATA frame budget during concurrent calls. Fixed-size responses now
+    report their content length to the HTTP transport.
+time: 2026-12-19T19:45:00.000000000+00:00

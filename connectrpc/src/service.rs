@@ -47,8 +47,7 @@ use http::Request;
 use http::Response;
 use http::StatusCode;
 use http::header;
-use http_body::Body;
-use http_body::Frame;
+use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use http_body_util::Full;
 use serde::Serialize;
@@ -904,24 +903,13 @@ fn connect_streaming_error_response(
     err: &ConnectError,
     codec_format: CodecFormat,
 ) -> Response<StreamingResponseBody> {
-    use futures::stream::StreamExt as _;
-
     let end_stream = EndStreamResponse::error(err, err.trailers());
     let mut encoder = crate::envelope::EnvelopeEncoder::uncompressed();
     let mut buf = bytes::BytesMut::new();
     // encode_end_stream is infallible for uncompressed data
     let _ = encoder.encode_end_stream(end_stream.to_json(), &mut buf);
-    let encoded = buf.freeze();
-
-    // Create a simple stream that yields just the error envelope
-    // Use .fuse() to make it safe to poll after returning None
-    let body_stream = futures::stream::unfold(Some(encoded), async |data| {
-        data.map(|bytes| (Ok(Frame::data(bytes)), None))
-    })
-    .fuse();
-
     let body = StreamingResponseBody {
-        inner: Box::pin(body_stream),
+        inner: StreamingResponseFrames::Final(Some(Frame::data(buf.freeze()))),
     };
 
     let response = Response::builder().status(StatusCode::OK).header(
@@ -933,7 +921,7 @@ fn connect_streaming_error_response(
 
     response.body(body).unwrap_or_else(|_| {
         Response::new(StreamingResponseBody {
-            inner: Box::pin(futures::stream::empty()),
+            inner: StreamingResponseFrames::Final(None),
         })
     })
 }
@@ -950,25 +938,14 @@ fn grpc_error_response(
 ) -> Response<StreamingResponseBody> {
     let grpc_trailers = build_grpc_trailers(Some(err), err.trailers());
 
-    let body_stream: Pin<Box<dyn Stream<Item = Result<Frame<Bytes>, Infallible>> + Send>> =
-        match protocol {
-            Protocol::Grpc => {
-                // For gRPC: emit HTTP/2 trailers frame (no data)
-                Box::pin(
-                    futures::stream::once(async move { Ok(Frame::trailers(grpc_trailers)) }).fuse(),
-                )
-            }
-            Protocol::GrpcWeb => {
-                // For gRPC-Web: encode trailers as a body frame with flag 0x80
-                let trailer_bytes = encode_grpc_web_trailers(&grpc_trailers);
-                Box::pin(
-                    futures::stream::once(async move { Ok(Frame::data(trailer_bytes)) }).fuse(),
-                )
-            }
-            Protocol::Connect => unreachable!("Connect handled separately"),
-        };
-
-    let body = StreamingResponseBody { inner: body_stream };
+    let frame = match protocol {
+        Protocol::Grpc => Frame::trailers(grpc_trailers),
+        Protocol::GrpcWeb => Frame::data(encode_grpc_web_trailers(&grpc_trailers)),
+        Protocol::Connect => unreachable!("Connect handled separately"),
+    };
+    let body = StreamingResponseBody {
+        inner: StreamingResponseFrames::Final(Some(frame)),
+    };
 
     let mut response = Response::builder().status(StatusCode::OK).header(
         header::CONTENT_TYPE,
@@ -992,7 +969,7 @@ fn grpc_error_response(
 
     response.body(body).unwrap_or_else(|_| {
         Response::new(StreamingResponseBody {
-            inner: Box::pin(futures::stream::empty()),
+            inner: StreamingResponseFrames::Final(None),
         })
     })
 }
@@ -1038,7 +1015,12 @@ fn headers_to_metadata(
 ///
 /// This wraps a stream of encoded response bytes and handles envelope framing.
 pub struct StreamingResponseBody {
-    inner: Pin<Box<dyn Stream<Item = Result<Frame<Bytes>, Infallible>> + Send>>,
+    inner: StreamingResponseFrames,
+}
+
+enum StreamingResponseFrames {
+    Batched(Box<BatchingEnvelopeStream>),
+    Final(Option<Frame<Bytes>>),
 }
 
 impl StreamingResponseBody {
@@ -1054,40 +1036,63 @@ impl StreamingResponseBody {
         compression: Option<(Arc<CompressionRegistry>, &'static str)>,
         compression_policy: CompressionPolicy,
     ) -> Self {
-        let inner: Pin<Box<dyn Stream<Item = Result<Frame<Bytes>, Infallible>> + Send>> =
-            match protocol {
-                Protocol::Grpc => Box::pin(create_grpc_envelope_stream(
-                    response_stream,
-                    trailers,
-                    compression,
-                    compression_policy,
-                )),
-                Protocol::GrpcWeb => Box::pin(create_grpc_web_envelope_stream(
-                    response_stream,
-                    trailers,
-                    compression,
-                    compression_policy,
-                )),
-                Protocol::Connect => Box::pin(create_envelope_stream(
-                    response_stream,
-                    trailers,
-                    compression,
-                    compression_policy,
-                )),
-            };
-        Self { inner }
+        let inner = match protocol {
+            Protocol::Grpc => create_grpc_envelope_stream(
+                response_stream,
+                trailers,
+                compression,
+                compression_policy,
+            ),
+            Protocol::GrpcWeb => create_grpc_web_envelope_stream(
+                response_stream,
+                trailers,
+                compression,
+                compression_policy,
+            ),
+            Protocol::Connect => {
+                create_envelope_stream(response_stream, trailers, compression, compression_policy)
+            }
+        };
+        Self {
+            inner: StreamingResponseFrames::Batched(Box::new(inner)),
+        }
     }
 }
 
 impl Body for StreamingResponseBody {
     type Data = Bytes;
     type Error = Infallible;
-
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        self.inner.as_mut().poll_next(cx)
+        match &mut self.inner {
+            StreamingResponseFrames::Batched(inner) => Pin::new(inner.as_mut()).poll_next(cx),
+            StreamingResponseFrames::Final(frame) => Poll::Ready(frame.take().map(Ok)),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match &self.inner {
+            StreamingResponseFrames::Batched(inner) => inner.done,
+            StreamingResponseFrames::Final(frame) => frame.is_none(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let frame = match &self.inner {
+            StreamingResponseFrames::Final(frame) => frame.as_ref(),
+            StreamingResponseFrames::Batched(inner) if inner.done => None,
+            StreamingResponseFrames::Batched(inner) => match &inner.pending_final {
+                Some(frame) => Some(frame),
+                None => return SizeHint::default(),
+            },
+        };
+        SizeHint::with_exact(
+            frame
+                .and_then(Frame::data_ref)
+                .map_or(0, |data| data.len() as u64),
+        )
     }
 }
 
@@ -1374,7 +1379,7 @@ fn create_envelope_stream(
     trailers: http::HeaderMap,
     compression: Option<(Arc<CompressionRegistry>, &'static str)>,
     compression_policy: CompressionPolicy,
-) -> impl Stream<Item = Result<Frame<Bytes>, Infallible>> + Send {
+) -> BatchingEnvelopeStream {
     BatchingEnvelopeStream::new(
         response_stream,
         trailers,
@@ -1390,7 +1395,7 @@ fn create_grpc_envelope_stream(
     trailers: http::HeaderMap,
     compression: Option<(Arc<CompressionRegistry>, &'static str)>,
     compression_policy: CompressionPolicy,
-) -> impl Stream<Item = Result<Frame<Bytes>, Infallible>> + Send {
+) -> BatchingEnvelopeStream {
     BatchingEnvelopeStream::new(
         response_stream,
         trailers,
@@ -1406,7 +1411,7 @@ fn create_grpc_web_envelope_stream(
     trailers: http::HeaderMap,
     compression: Option<(Arc<CompressionRegistry>, &'static str)>,
     compression_policy: CompressionPolicy,
-) -> impl Stream<Item = Result<Frame<Bytes>, Infallible>> + Send {
+) -> BatchingEnvelopeStream {
     BatchingEnvelopeStream::new(
         response_stream,
         trailers,
@@ -1681,6 +1686,26 @@ impl Body for GrpcUnaryBody {
             Poll::Ready(None)
         }
     }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none() && self.payload.is_empty() && self.trailers.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let data = self.data.as_ref().map_or(0, |data| data.len() as u64);
+        let payload = self
+            .payload
+            .iter()
+            .map(|data| data.len() as u64)
+            .sum::<u64>();
+        // The hint counts DATA bytes, including gRPC-Web's encoded trailers,
+        // but not native gRPC's trailing HEADERS.
+        let trailers = match &self.trailers {
+            Some(GrpcUnaryTrailers::WebBody(data)) => data.len() as u64,
+            _ => 0,
+        };
+        SizeHint::with_exact(data + payload + trailers)
+    }
 }
 
 /// Response body type that can be Connect unary, gRPC unary, or streaming.
@@ -1706,6 +1731,22 @@ impl Body for ConnectRpcBody {
             ConnectRpcBody::Full(inner) => Pin::new(inner).poll_frame(cx),
             ConnectRpcBody::GrpcUnary(inner) => Pin::new(inner).poll_frame(cx),
             ConnectRpcBody::Streaming(inner) => Pin::new(inner).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(inner) => inner.is_end_stream(),
+            Self::GrpcUnary(inner) => inner.is_end_stream(),
+            Self::Streaming(inner) => inner.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full(inner) => inner.size_hint(),
+            Self::GrpcUnary(inner) => inner.size_hint(),
+            Self::Streaming(inner) => inner.size_hint(),
         }
     }
 }
@@ -3725,6 +3766,93 @@ mod tests {
     use crate::ErrorCode;
     use futures::FutureExt as _;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn unary_body_hints_for_full_and_empty() {
+        let mut body = ConnectRpcBody::Full(Full::new(Bytes::from_static(b"hello")));
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(5));
+        assert!(body.frame().await.unwrap().unwrap().is_data());
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+
+        let body = ConnectRpcBody::Full(Full::new(Bytes::new()));
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn unary_body_hints_keep_native_grpc_trailers() {
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+        let mut body = ConnectRpcBody::GrpcUnary(GrpcUnaryBody {
+            data: Some(Bytes::from_static(b"head")),
+            payload: [Bytes::from_static(b"payload"), Bytes::from_static(b"!")].into(),
+            trailers: Some(GrpcUnaryTrailers::Http2(trailers.clone())),
+        });
+        for remaining in [12, 8, 1] {
+            assert!(!body.is_end_stream());
+            assert_eq!(body.size_hint().exact(), Some(remaining));
+            assert!(body.frame().await.unwrap().unwrap().is_data());
+        }
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert!(!body.is_end_stream(), "trailers are still pending");
+        assert_eq!(
+            body.frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_trailers()
+                .unwrap(),
+            trailers
+        );
+        assert!(body.is_end_stream());
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn unary_body_hints_count_grpc_web_trailers_as_data() {
+        let mut body = ConnectRpcBody::GrpcUnary(GrpcUnaryBody {
+            data: Some(Bytes::from_static(b"head")),
+            payload: VecDeque::new(),
+            trailers: Some(GrpcUnaryTrailers::WebBody(Bytes::from_static(b"trailer"))),
+        });
+        assert_eq!(body.size_hint().exact(), Some(11));
+        assert!(body.frame().await.unwrap().unwrap().is_data());
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(7));
+        assert!(body.frame().await.unwrap().unwrap().is_data());
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn streaming_body_hints_preserve_the_final_frame() {
+        for protocol in [Protocol::Connect, Protocol::Grpc, Protocol::GrpcWeb] {
+            let stream = futures::stream::iter([Ok(Bytes::from_static(b"hello").into())]).boxed();
+            let mut body = ConnectRpcBody::Streaming(StreamingResponseBody::new(
+                stream,
+                http::HeaderMap::new(),
+                protocol,
+                None,
+                CompressionPolicy::default(),
+            ));
+            assert!(!body.is_end_stream());
+            assert_eq!(body.size_hint().exact(), None);
+            assert!(body.frame().await.unwrap().unwrap().is_data());
+            assert!(!body.is_end_stream(), "final frame is still pending");
+            let remaining = body.size_hint().exact();
+            let final_frame = body.frame().await.unwrap().unwrap();
+            assert_eq!(final_frame.is_trailers(), protocol == Protocol::Grpc);
+            assert_eq!(
+                remaining,
+                Some(final_frame.data_ref().map_or(0, |data| data.len() as u64))
+            );
+            assert!(body.is_end_stream());
+            assert_eq!(body.size_hint().exact(), Some(0));
+            assert!(body.frame().await.is_none());
+        }
+    }
 
     /// Every limit must survive the builder chain and come back out of the
     /// accessor of the same name. Setting all three in one chain also pins
