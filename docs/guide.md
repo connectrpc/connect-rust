@@ -434,6 +434,12 @@ cases:
 
 Rename one of them in the proto.
 
+An RPC cannot be named `New`, `Config` or `ConfigMut` either (nor `new`,
+`config` or `config_mut`): the generated client's own `new`, `config` and
+`config_mut` methods have those names, so generation fails with an error such
+as ``service pkg.Foo: RPC method "Config" generates Rust identifier `config`,
+which the generated client already defines; rename it in the proto``.
+
 In `connectrpc-build` output, that module also contains the package's
 top-level messages and enums. It contains each message's view types too:
 `GreetRequestView` and `GreetRequestOwnedView` for `message GreetRequest`,

@@ -1466,6 +1466,12 @@ fn generate_all_message_encodable_impls(
     Ok(out)
 }
 
+/// The inherent methods a generated client defines for itself, in the same
+/// `impl` block as one method per RPC. An RPC whose snake_case name is one of
+/// these would emit a second definition, so [`check_method_collisions`]
+/// rejects it.
+const CLIENT_INHERENT_METHODS: [&str; 3] = ["new", "config", "config_mut"];
+
 /// Reject RPC method sets whose generated Rust identifiers collide within
 /// one service.
 ///
@@ -1475,13 +1481,20 @@ fn generate_all_message_encodable_impls(
 /// one whose snake form equals another's plus a generated suffix (`Get` +
 /// `GetWithOptions`), would emit duplicate definitions
 /// and fail to compile with an error pointing at generated code rather than
-/// the proto. Collisions between services sharing a module are
-/// [`check_module_collisions`]'s job.
+/// the proto. So would a method whose snake_case name is one of the client's
+/// own inherent methods, [`CLIENT_INHERENT_METHODS`]. Collisions between
+/// services sharing a module are [`check_module_collisions`]'s job.
 fn check_method_collisions(service_name: &str, service: &ServiceDescriptorProto) -> Result<()> {
     let mut seen: HashMap<String, String> = HashMap::new();
     for m in &service.method {
         let proto_name = m.name.as_deref().unwrap_or("");
         let snake = proto_name.to_snake_case();
+        if CLIENT_INHERENT_METHODS.contains(&snake.as_str()) {
+            anyhow::bail!(
+                "service {service_name}: RPC method {proto_name:?} generates Rust identifier \
+                 `{snake}`, which the generated client already defines; rename it in the proto"
+            );
+        }
         let idents = [snake.clone(), format!("{snake}_with_options")];
         for ident in &idents {
             if let Some(prev) = seen.get(ident) {
@@ -4044,6 +4057,70 @@ mod tests {
             msg.contains("`ping_with_options`"),
             "missing rust ident: {msg}"
         );
+    }
+
+    /// The client's own `new`, `config` and `config_mut` share an `impl`
+    /// block with one method per RPC, so an RPC of the same snake_case name
+    /// would emit a second definition (E0592 in generated code).
+    #[test]
+    fn method_named_like_client_inherent_method_errors() {
+        for (rpc, ident) in [
+            ("Config", "config"),
+            ("ConfigMut", "config_mut"),
+            ("New", "new"),
+            ("config_mut", "config_mut"),
+        ] {
+            let file = minimal_file_with_methods("example.v1", &["Ping", rpc]);
+            let Err(err) = gen_service(std::slice::from_ref(&file), 0, &[], false) else {
+                panic!("RPC {rpc:?} must be rejected");
+            };
+            let msg = err.to_string();
+            assert!(msg.contains("PingService"), "missing service name: {msg}");
+            assert!(msg.contains(&format!("{rpc:?}")), "missing method: {msg}");
+            assert!(
+                msg.contains(&format!("`{ident}`")),
+                "missing rust ident: {msg}"
+            );
+        }
+    }
+
+    /// Names that merely contain a client method name are fine.
+    #[test]
+    fn method_containing_client_inherent_name_is_accepted() {
+        let file = minimal_file_with_methods(
+            "example.v1",
+            &["Configure", "GetConfig", "NewConfig", "ConfigMutate"],
+        );
+        let code = gen_service(std::slice::from_ref(&file), 0, &[], false).unwrap();
+        syn::parse_str::<syn::File>(&code).expect("generated code parses");
+    }
+
+    /// Every method the generated client defines besides the RPC ones is in
+    /// [`CLIENT_INHERENT_METHODS`], so adding a client method without
+    /// reserving its name fails here.
+    #[test]
+    fn client_inherent_methods_are_all_reserved() {
+        let out = format_minimal_service(false);
+        let file = syn::parse_str::<syn::File>(&out).expect("generated code parses");
+        let mut found: Vec<String> = file
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Impl(i) if i.trait_.is_none() => Some(i),
+                _ => None,
+            })
+            .filter(|i| quote!(#i).to_string().contains("PingServiceClient"))
+            .flat_map(|i| i.items.iter())
+            .filter_map(|item| match item {
+                syn::ImplItem::Fn(f) => Some(f.sig.ident.to_string()),
+                _ => None,
+            })
+            .filter(|name| name != "ping" && name != "ping_with_options")
+            .collect();
+        found.sort();
+        let mut reserved: Vec<String> = CLIENT_INHERENT_METHODS.map(String::from).to_vec();
+        reserved.sort();
+        assert_eq!(found, reserved, "client inherent methods drifted:\n{out}");
     }
 
     #[test]
