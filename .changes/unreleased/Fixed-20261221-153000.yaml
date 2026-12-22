@@ -1,0 +1,9 @@
+kind: Fixed
+body: |-
+    **An RPC named `New`, `Config` or `ConfigMut` is rejected by code
+    generation, not by the compiler ([#345]).** The generated client's own
+    `new`, `config` and `config_mut` methods share an `impl` block with one
+    method per RPC, so such an RPC failed with E0592 in generated code.
+    Generation now fails with an error that names the RPC and says to rename it
+    in the proto.
+time: 2026-12-21T15:30:00.000000000+00:00
