@@ -41,6 +41,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
+use bytes::BytesMut;
 use futures::{Stream, StreamExt};
 use http::Method;
 use http::Request;
@@ -283,6 +284,43 @@ fn parse_timeout(s: &str, protocol: Protocol) -> Option<Duration> {
     }
 }
 
+/// The data frames of a body, joined as they arrive.
+///
+/// One non-empty frame is kept as it is, without a copy. A second one makes a
+/// new buffer, and every frame is copied into it and then dropped.
+#[derive(Default)]
+pub(crate) struct JoinedFrames {
+    first: Option<Bytes>,
+    joined: Option<BytesMut>,
+}
+
+impl JoinedFrames {
+    pub(crate) fn push(&mut self, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        match &mut self.joined {
+            Some(buf) => buf.extend_from_slice(&data),
+            None => match self.first.take() {
+                None => self.first = Some(data),
+                Some(first) => {
+                    let mut buf = BytesMut::with_capacity(first.len() + data.len());
+                    buf.extend_from_slice(&first);
+                    buf.extend_from_slice(&data);
+                    self.joined = Some(buf);
+                }
+            },
+        }
+    }
+
+    pub(crate) fn into_bytes(self) -> Bytes {
+        match self.joined {
+            Some(buf) => buf.freeze(),
+            None => self.first.unwrap_or_default(),
+        }
+    }
+}
+
 /// Collect a request body with an enforced on-wire size limit.
 ///
 /// Wraps the body in `http_body_util::Limited` so that allocation is bounded
@@ -301,8 +339,19 @@ where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    match http_body_util::Limited::new(body, limit).collect().await {
-        Ok(collected) => Ok(collected.to_bytes()),
+    let read = async {
+        let mut body = std::pin::pin!(http_body_util::Limited::new(body, limit));
+        let mut frames = JoinedFrames::default();
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame?.into_data() {
+                frames.push(data);
+            }
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(frames.into_bytes())
+    };
+
+    match read.await {
+        Ok(bytes) => Ok(bytes),
         Err(err) => {
             if err
                 .downcast_ref::<http_body_util::LengthLimitError>()
@@ -4129,6 +4178,26 @@ mod tests {
         let err = collect_body_limited(body, 5).await.unwrap_err();
         assert_eq!(err.code, crate::error::ErrorCode::ResourceExhausted);
         assert!(err.message.as_deref().unwrap().contains("limit 5"));
+    }
+
+    #[tokio::test]
+    async fn test_collect_body_limited_joins_frames_as_they_arrive() {
+        // The test keeps one handle on each frame, so `is_unique` is true
+        // only when the collector holds none.
+        let frames = ["abc", "def", "ghi", "jkl"].map(|s| Bytes::from(s.to_owned()));
+        let mut next = 0;
+        let body = http_body_util::StreamBody::new(futures::stream::poll_fn(move |_| {
+            // The first frame is held until a second one arrives.
+            if next >= 2 {
+                assert!(frames[..next].iter().all(Bytes::is_unique), "held at {next}");
+            }
+            let frame = frames.get(next).cloned().map(Frame::data);
+            next += 1;
+            Poll::Ready(frame.map(Ok::<_, std::io::Error>))
+        }));
+
+        let result = collect_body_limited(body, 1024).await.unwrap();
+        assert_eq!(&result[..], b"abcdefghijkl");
     }
 
     #[tokio::test(start_paused = true)]
