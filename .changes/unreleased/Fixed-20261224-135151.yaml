@@ -1,0 +1,6 @@
+kind: Fixed
+body: |-
+    **The server joins the frames of a request body as they arrive**, as the
+    client does for a response body, and drops each frame once it is copied. A
+    body of one frame is still returned without a copy.
+time: 2026-12-24T13:51:51.000000000+00:00

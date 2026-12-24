@@ -182,6 +182,7 @@ use crate::error::ErrorCode;
 use crate::error::ErrorDetail;
 use crate::protocol::Protocol;
 use crate::protocol::hdr;
+use crate::service::JoinedFrames;
 use crate::spec::{Spec, SpecOrigin, StreamType};
 
 /// Type alias for a boxed future, used in service implementations.
@@ -5263,9 +5264,7 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut stream = std::pin::pin!(body);
-    // Hold the first frame by refcount so a one-frame body is never copied.
-    let mut head: Option<Bytes> = None;
-    let mut joined: Option<BytesMut> = None;
+    let mut frames = JoinedFrames::default();
     let mut len: usize = 0;
 
     loop {
@@ -5284,21 +5283,7 @@ where
                         format!("response body size exceeds limit {max_size}"),
                     ));
                 }
-                if data.is_empty() {
-                    continue;
-                }
-                match &mut joined {
-                    Some(buf) => buf.extend_from_slice(&data),
-                    None => match head.take() {
-                        None => head = Some(data),
-                        Some(first) => {
-                            let mut buf = BytesMut::with_capacity(len);
-                            buf.extend_from_slice(&first);
-                            buf.extend_from_slice(&data);
-                            joined = Some(buf);
-                        }
-                    },
-                }
+                frames.push(data);
             }
             Some(Err(e)) => {
                 return Err(classify_body_read_error(
@@ -5311,15 +5296,7 @@ where
         }
     }
 
-    debug_assert!(
-        head.is_none() || joined.is_none(),
-        "head and joined are never both set"
-    );
-    Ok(match (head, joined) {
-        (_, Some(buf)) => buf.freeze(),
-        (Some(first), None) => first,
-        (None, None) => Bytes::new(),
-    })
+    Ok(frames.into_bytes())
 }
 
 /// Percent-decode a gRPC message string.
