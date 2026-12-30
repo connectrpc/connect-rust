@@ -125,3 +125,10 @@ refining_impl_trait = { level = "allow", priority = -1 }
 [workspace.lints.clippy]
 dbg_macro = "warn"
 uninlined_format_args = "warn"
+
+# Temporary for draft review. Replace with a release containing anthropics/buffa#941.
+[patch.crates-io]
+buffa = { git = "https://github.com/anthropics/buffa", rev = "e10b2689124d7995ab02b2bc3af3ce9a17d075e5" }
+buffa-codegen = { git = "https://github.com/anthropics/buffa", rev = "e10b2689124d7995ab02b2bc3af3ce9a17d075e5" }
+buffa-descriptor = { git = "https://github.com/anthropics/buffa", rev = "e10b2689124d7995ab02b2bc3af3ce9a17d075e5" }
+buffa-types = { git = "https://github.com/anthropics/buffa", rev = "e10b2689124d7995ab02b2bc3af3ce9a17d075e5" }
