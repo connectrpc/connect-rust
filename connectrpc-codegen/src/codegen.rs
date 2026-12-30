@@ -50,6 +50,12 @@ pub struct Options {
     /// verbatim except for [`CodeGenConfig::generate_views`], which is
     /// forced to `true` (service stubs require view types).
     ///
+    /// For server-only builds, set [`Self::gate_client_feature`] and use
+    /// [`CodeGenConfig::generate_views_in`] to disable views with `(".", false)`
+    /// followed by rules enabling all inputs and the messages they reach.
+    /// Restore output views and their dependencies when building the client.
+    /// In split builds, use the same rules as the message generator.
+    ///
     /// [`Options::default()`] starts from buffa's defaults but enables
     /// `generate_json` (the Connect protocol's JSON codec needs it; buffa's
     /// own default is `false`).
@@ -192,7 +198,7 @@ fn emit_service_files(
     // - module-scope service and method identifiers (issue #279), and the
     //   types buffa puts in that module (issue #330), for the same reason.
     let mut batch = BatchState {
-        colliding_aliases: collect_alias_collisions(proto_file, file_to_generate),
+        colliding_aliases: collect_alias_collisions(proto_file, file_to_generate, resolver),
         root_types: buffa_root_types(proto_file, file_to_generate, resolver),
         gate_client_feature: options.gate_client_feature,
         client_feature_name: client_feature_name.to_string(),
@@ -1202,6 +1208,20 @@ fn buffa_root_types(
             } else {
                 format!("{kind} {package}.{name} in {file_name}")
             };
+            let suffixes = if suffixes.is_empty() || config.generate_views_in.is_empty() {
+                suffixes
+            } else {
+                let fqn = if package.is_empty() {
+                    format!(".{name}")
+                } else {
+                    format!(".{package}.{name}")
+                };
+                if resolver.ctx.generate_views(&fqn) {
+                    suffixes
+                } else {
+                    &[]
+                }
+            };
             for suffix in suffixes {
                 views
                     .entry((package, format!("{rust_name}{suffix}")))
@@ -1234,6 +1254,7 @@ fn buffa_root_types(
 fn collect_alias_collisions(
     proto_file: &[FileDescriptorProto],
     file_to_generate: &[String],
+    resolver: &TypeResolver<'_>,
 ) -> std::collections::BTreeSet<(String, String)> {
     use std::collections::BTreeMap;
     // (package, alias_name) -> first FQN seen; subsequent distinct FQNs
@@ -1258,6 +1279,9 @@ fn collect_alias_collisions(
                     .into_iter()
                     .flatten()
                 {
+                    if !resolver.ctx.generate_views(fqn) {
+                        continue;
+                    }
                     let alias = owned_view_alias_ident(fqn).to_string();
                     let key = (package.clone(), alias);
                     match first_seen.get(&key) {
@@ -1301,7 +1325,7 @@ fn generate_owned_view_aliases(
                 .into_iter()
                 .flatten()
             {
-                if alias_collides(batch, package, fqn) {
+                if !resolver.ctx.generate_views(fqn) || alias_collides(batch, package, fqn) {
                     continue;
                 }
                 if !batch
@@ -1360,7 +1384,7 @@ fn generate_encodable_view_impls(
 }
 
 /// Emit the `Encodable<M>` impl pair (plain view + `OwnedView`) for one
-/// message FQN, or `None` when the pair was already emitted in this batch
+/// message FQN, or `None` when views are disabled, the pair was already emitted,
 /// or the type resolves to a foreign (`::`-rooted `extern_path`) crate —
 /// there the impl would be an orphan.
 fn encodable_impl_pair(
@@ -1369,7 +1393,7 @@ fn encodable_impl_pair(
     resolver: &TypeResolver<'_>,
     batch: &mut BatchState,
 ) -> Result<Option<TokenStream>> {
-    if !batch.encodable_seen.insert(fqn.to_string()) {
+    if !resolver.ctx.generate_views(fqn) || !batch.encodable_seen.insert(fqn.to_string()) {
         return Ok(None);
     }
     let path = resolver.resolve_path(fqn, package)?;
@@ -1653,6 +1677,23 @@ fn generate_service(
     } else {
         format!("{package}.{service_name}")
     };
+    for method in &service.method {
+        let rpc = method.name.as_deref().unwrap_or("");
+        if let Some(input) = method.input_type.as_deref()
+            && !resolver.ctx.generate_views(input)
+        {
+            anyhow::bail!("{full_service_name}.{rpc} requires a view for input {input}");
+        }
+        if !batch.gate_client_feature
+            && let Some(output) = method.output_type.as_deref()
+            && !resolver.ctx.generate_views(output)
+        {
+            anyhow::bail!(
+                "{full_service_name}.{rpc} needs an output view for {output} in the client. \
+                 Enable its view or set gate_client_feature for a server-only build."
+            );
+        }
+    }
     let idents = ServiceIdents::new(service_name);
     check_module_collisions(file, &full_service_name, service, &idents, batch)?;
     let ServiceIdents {
@@ -2900,7 +2941,7 @@ mod tests {
         let file = &files[target_idx];
         let service = &file.service[0];
         let mut batch = BatchState {
-            colliding_aliases: collect_alias_collisions(files, &target_name),
+            colliding_aliases: collect_alias_collisions(files, &target_name, &resolver),
             ..BatchState::default()
         };
         Ok(generate_service(file, service, &resolver, &mut batch)?.to_string())
@@ -2941,7 +2982,7 @@ mod tests {
             .collect::<Vec<_>>();
         let resolver = TypeResolver::new(files, &target_name, &config, require_extern);
         let mut batch = BatchState {
-            colliding_aliases: collect_alias_collisions(files, &target_name),
+            colliding_aliases: collect_alias_collisions(files, &target_name, &resolver),
             ..BatchState::default()
         };
         Ok(generate_connect_services(&files[target_idx], &resolver, &mut batch)?.to_string())
@@ -2966,6 +3007,72 @@ mod tests {
             !code.contains("'static + use"),
             "'static bound on body should be dropped: {code}"
         );
+    }
+
+    #[test]
+    fn selective_views_skip_response_alias_and_encodable_impls() {
+        let file = four_shape_file("Svc", "Req", "Resp");
+        let mut options = Options {
+            gate_client_feature: true,
+            ..Default::default()
+        };
+        options.buffa.generate_views_in = vec![(".".into(), false), (".pkg.Req".into(), true)];
+        let stubs = unified_stubs(std::slice::from_ref(&file), &options);
+        assert!(stubs.contains("pub type OwnedReqView ="));
+        assert!(!stubs.contains("pub type OwnedRespView ="));
+        assert!(
+            !stubs
+                .lines()
+                .any(|line| line.starts_with("impl ::connectrpc::Encodable<Resp>"))
+        );
+
+        options
+            .buffa
+            .generate_views_in
+            .push((".pkg.Resp".into(), true));
+        let stubs = unified_stubs(&[file], &options);
+        assert_aliases(&stubs, true);
+        assert_eq!(
+            stubs
+                .lines()
+                .filter(|line| line.starts_with("impl ::connectrpc::Encodable<Resp>"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn selective_views_do_not_reserve_disabled_view_names() {
+        let file = four_shape_file("RespView", "Req", "Resp");
+        let mut options = Options {
+            gate_client_feature: true,
+            ..Default::default()
+        };
+        options
+            .buffa
+            .generate_views_in
+            .push((".pkg.Resp".into(), false));
+        unified_stubs(&[file], &options);
+    }
+
+    #[test]
+    fn selective_views_require_inputs_and_ungated_client_outputs() {
+        let file = four_shape_file("Svc", "Req", "Resp");
+        let mut options = Options::default();
+        options
+            .buffa
+            .generate_views_in
+            .push((".pkg.Resp".into(), false));
+        let error = generate_files_err_with(std::slice::from_ref(&file), &options);
+        assert!(error.contains(".pkg.Resp") && error.contains("gate_client_feature"));
+
+        options.gate_client_feature = true;
+        options
+            .buffa
+            .generate_views_in
+            .push((".pkg.Req".into(), false));
+        let error = generate_files_err_with(&[file], &options);
+        assert!(error.contains(".pkg.Req") && error.contains("input"));
     }
 
     #[test]
@@ -4768,7 +4875,11 @@ mod tests {
         let resolver = TypeResolver::new(std::slice::from_ref(&file), &target, &config, false);
         let service = &file.service[0];
         let mut batch = BatchState {
-            colliding_aliases: collect_alias_collisions(std::slice::from_ref(&file), &target),
+            colliding_aliases: collect_alias_collisions(
+                std::slice::from_ref(&file),
+                &target,
+                &resolver,
+            ),
             gate_client_feature,
             client_feature_name: client_feature_name.to_string(),
             ..BatchState::default()
@@ -5172,7 +5283,11 @@ mod tests {
         let target = vec!["two.proto".to_string()];
         let resolver = TypeResolver::new(std::slice::from_ref(&file), &target, &config, false);
         let mut batch = BatchState {
-            colliding_aliases: collect_alias_collisions(std::slice::from_ref(&file), &target),
+            colliding_aliases: collect_alias_collisions(
+                std::slice::from_ref(&file),
+                &target,
+                &resolver,
+            ),
             gate_client_feature: true,
             ..BatchState::default()
         };
@@ -5804,7 +5919,7 @@ mod tests {
         let resolver = TypeResolver::new(&files, &targets, &config, false);
 
         let mut batch = BatchState {
-            colliding_aliases: collect_alias_collisions(&files, &targets),
+            colliding_aliases: collect_alias_collisions(&files, &targets, &resolver),
             ..BatchState::default()
         };
         let code_a = generate_connect_services(&files[0], &resolver, &mut batch).unwrap();
