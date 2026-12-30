@@ -1,0 +1,8 @@
+kind: Added
+body: |-
+    **Server-only builds can omit response views.** With the client behind a
+    feature, set `buffa.generate_views_in` to keep views for request types and
+    the messages they reach. The generator skips view aliases and `Encodable`
+    implementations for omitted views. Enable response views when building
+    the client.
+time: 2026-12-30T01:03:00.000000000+00:00
